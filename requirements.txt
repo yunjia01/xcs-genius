@@ -1,0 +1,28 @@
+# XCS Genius - Requirements
+# Python 3.8+
+
+# Core dependencies
+fastapi==0.104.1
+starlette==0.27.0  # 固定版本以兼容fastapi 0.104.1
+uvicorn[standard]==0.24.0
+python-dotenv==1.0.0
+pydantic==2.5.0
+pydantic-settings==2.1.0
+
+# AI & Agent
+agentscope>=1.0.0  # 使用1.x版本，API稳定
+openai==1.6.1
+httpx==0.25.2
+
+# Chemistry & Scientific Computing
+rdkit==2023.9.1
+pandas==2.1.4
+numpy==1.26.4  # 固定版本以确保与pandas 2.1.4兼容
+openpyxl==3.1.2
+
+# Database
+# sqlite3  # Built-in (无需安装，Python内置模块)
+
+# Utilities
+python-multipart==0.0.6
+aiofiles==23.2.1
