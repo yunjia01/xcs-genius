@@ -29,8 +29,93 @@ logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 logging.getLogger("agentscope").setLevel(logging.WARNING)
 
 
-# 全局Agent实例（单例模式，复用Agent）
-_global_agent = None
+# ============================================================================
+# Agent会话管理（修复并发安全问题）
+# ============================================================================
+from asyncio import Lock
+from typing import Dict
+from time import time
+
+class AgentSession:
+    """Agent会话封装
+    
+    每个会话独立拥有：
+    - Agent实例
+    - 创建时间
+    - 最后活跃时间
+    """
+    def __init__(self, agent, context_path: Optional[str] = None):
+        self.agent = agent
+        self.context_path = context_path
+        self.created_at = time()
+        self.last_active = time()
+        self.lock = Lock()  # 会话级锁
+    
+    def touch(self):
+        """更新最后活跃时间"""
+        self.last_active = time()
+
+class AgentSessionManager:
+    """Agent会话管理器
+    
+    功能：
+    1. 基于session_id管理独立的Agent实例
+    2. 自动清理过期会话
+    3. 并发安全保护
+    """
+    def __init__(self, max_idle_time: int = 3600):
+        self.sessions: Dict[str, AgentSession] = {}
+        self.max_idle_time = max_idle_time
+        self._lock = Lock()
+    
+    async def get_or_create_session(self, session_id: str, context_path: Optional[str] = None) -> AgentSession:
+        """获取或创建会话
+        
+        Args:
+            session_id: 会话ID（通常是message_id或workflow_id）
+            context_path: 上下文路径
+            
+        Returns:
+            AgentSession实例
+        """
+        async with self._lock:
+            # 清理过期会话
+            await self._cleanup_expired()
+            
+            # 获取或创建
+            if session_id not in self.sessions:
+                logger.info(f"[SESSION] 创建新会话: {session_id}")
+                agent = QuotationAgent(context_path=context_path)
+                self.sessions[session_id] = AgentSession(agent, context_path)
+            else:
+                logger.info(f"[SESSION] 复用现有会话: {session_id}")
+                self.sessions[session_id].touch()
+            
+            return self.sessions[session_id]
+    
+    async def _cleanup_expired(self):
+        """清理过期会话"""
+        current_time = time()
+        expired_ids = []
+        
+        for session_id, session in self.sessions.items():
+            if current_time - session.last_active > self.max_idle_time:
+                expired_ids.append(session_id)
+        
+        if expired_ids:
+            for session_id in expired_ids:
+                del self.sessions[session_id]
+            logger.info(f"[SESSION] 清理了 {len(expired_ids)} 个过期会话")
+    
+    def get_stats(self) -> dict:
+        """获取会话统计信息"""
+        return {
+            "total_sessions": len(self.sessions),
+            "active_sessions": sum(1 for s in self.sessions.values() if time() - s.last_active < 300)
+        }
+
+# 全局会话管理器
+_session_manager = AgentSessionManager(max_idle_time=3600)
 
 
 # ============================================================================
@@ -167,33 +252,31 @@ def ensure_workspace_directories(context_path: str) -> None:
         raise
 
 
-async def get_agent(context_path: Optional[str] = None):
-    """获取Agent实例（根据context_path动态创建）
-    
-    如果提供context_path，创建新实例（支持文件操作）
-    否则使用全局单例实例
+async def get_agent(context_path: Optional[str] = None, session_id: Optional[str] = None):
+    """获取Agent实例（使用会话管理器，确保并发安全）
     
     Args:
         context_path: 上下文目录路径（可选）
+        session_id: 会话ID（用于隔离并发请求）
         
     Returns:
         QuotationAgent实例
     """
-    global _global_agent
-    
-    # 如果有context_path，创建新实例
-    if context_path:
-        logger.info(f"[SERVER] 创建带context_path的Agent: {context_path}")
-        # ⭐ 自动创建必要的目录结构
-        ensure_workspace_directories(context_path)
+    # 如果没有提供session_id，创建临时Agent（不缓存）
+    if not session_id:
+        logger.info("[SERVER] 创建临时Agent实例（无会话ID）")
+        if context_path:
+            ensure_workspace_directories(context_path)
         return QuotationAgent(context_path=context_path)
     
-    # 否则使用全局实例
-    if _global_agent is None:
-        logger.info("[SERVER] 创建全局Agent实例")
-        _global_agent = QuotationAgent()
+    # 使用会话管理器获取或创建Agent
+    session = await _session_manager.get_or_create_session(session_id, context_path)
     
-    return _global_agent
+    # 确保工作空间目录存在
+    if context_path:
+        ensure_workspace_directories(context_path)
+    
+    return session.agent
 
 
 @asynccontextmanager
@@ -214,12 +297,12 @@ async def lifespan(app: FastAPI):
     
     logger.info("=" * 60)
     
-    # 预初始化Agent（可选）
+    # 预初始化会话管理器（检查）
     try:
-        await get_agent()
-        logger.info("✅ Agent预初始化完成")
+        stats = _session_manager.get_stats()
+        logger.info(f"✅ 会话管理器已就绪: {stats}")
     except Exception as e:
-        logger.warning(f"⚠️ Agent预初始化失败: {e}")
+        logger.warning(f"⚠️ 会话管理器检查失败: {e}")
     
     # 启动缓存清理任务
     cleanup_task = asyncio.create_task(periodic_cache_cleanup())
@@ -591,8 +674,9 @@ async def chat_messages_curve(
         if request.response_mode != "streaming":
             raise HTTPException(status_code=400, detail="仅支持streaming模式")
         
-        # 获取Agent实例（传递context_link）
-        agent = await get_agent(context_path=request.context_link)
+        # 获取Agent实例（传递session_id用于隔离）
+        session_id = request.message_id or request.workflow_id or f"temp_{time.time()}"
+        agent = await get_agent(context_path=request.context_link, session_id=session_id)
         
         # 清空记忆（每次请求独立）
         await agent.clear_memory()

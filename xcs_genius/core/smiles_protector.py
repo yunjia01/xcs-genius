@@ -5,20 +5,24 @@
 1. 输入脱敏：将用户输入的SMILES替换为Token
 2. Token还原：将Token还原为真实SMILES（供工具函数使用）
 3. 输出过滤：移除工具返回中的SMILES字段
-4. 映射管理：维护Token与SMILES的映射关系
+4. 映射管理：维护Token与SMILES的映射关系（支持持久化）
 """
 import hashlib
 import re
+import logging
 from typing import Dict, Any, List, Tuple, Optional, Set
+
+logger = logging.getLogger(__name__)
 
 
 class SMILESProtector:
-    """SMILES数据保护器
+    """SMILES数据保护器（带持久化支持）
     
     核心功能：
     - mask_input(): 输入脱敏，SMILES → Token
     - unmask_for_tools(): Token还原，Token → {original, canonical}
     - mask_output(): 输出脱敏（本方案中简化，主要靠字段过滤）
+    - 支持Token持久化存储（Redis/JSON）
     """
     
     # SMILES合法字符集
@@ -27,28 +31,33 @@ class SMILESProtector:
         '0123456789@+\\-=#$:/.()[]%'
     )
     
-    def __init__(self, debug: bool = False):
+    def __init__(self, debug: bool = False, token_store=None):
         """初始化保护器
         
         Args:
             debug: 是否开启调试模式
+            token_store: Token持久化存储实例（可选）
         """
         self.debug = debug
+        self.token_store = token_store
         
+        # 内存映射表（用于快速访问）
         # 映射表1: Token → {original_smiles, canonical_smiles}
-        # 这是最重要的映射，保证原始SMILES不丢失
         self.token_to_data: Dict[str, Dict[str, str]] = {}
         
         # 映射表2: Canonical SMILES → Token
-        # 保证相同分子使用同一个Token
         self.canonical_to_token: Dict[str, str] = {}
         
         # 映射表3: Original SMILES → Token
-        # 用于快速查找已处理的SMILES
         self.original_to_token: Dict[str, str] = {}
         
         # 缓存：SMILES标准化结果
         self._validation_cache: Dict[str, Tuple[bool, Optional[str], Optional[str]]] = {}
+        
+        if token_store:
+            logger.info("[SMILES_PROTECTOR] ✅ Token持久化已启用")
+        else:
+            logger.warning("[SMILES_PROTECTOR] ⚠️  Token持久化未启用（仅内存存储）")
     
     def mask_input(self, user_input: str) -> Tuple[str, List[Dict[str, str]]]:
         """输入脱敏：将用户输入中的SMILES替换为Token
@@ -289,7 +298,7 @@ class SMILESProtector:
             return False, None, error_msg
     
     def _generate_token(self, original: str, canonical: str) -> str:
-        """生成Token（基于canonical SMILES）
+        """生成Token（基于canonical SMILES，支持持久化）
         
         Args:
             original: 原始SMILES
@@ -298,28 +307,68 @@ class SMILESProtector:
         Returns:
             str: Token字符串，格式为 SMILES_<8位哈希>
         """
-        # 检查是否已经为这个canonical SMILES生成过Token
+        # 🆕 步骤1：检查持久化存储中是否已存在
+        if self.token_store:
+            store_key = f"canonical:{canonical}"
+            cached_data = self.token_store.get(store_key)
+            if cached_data and 'token' in cached_data:
+                existing_token = cached_data['token']
+                logger.debug(f"[TOKEN] 从持久化存储获取: {canonical[:10]}... → {existing_token}")
+                
+                # 同步到内存映射表
+                self.canonical_to_token[canonical] = existing_token
+                self.token_to_data[existing_token] = {
+                    'original': original,
+                    'canonical': canonical
+                }
+                if original not in self.original_to_token:
+                    self.original_to_token[original] = existing_token
+                
+                return existing_token
+        
+        # 步骤2：检查内存中是否已存在
         if canonical in self.canonical_to_token:
             existing_token = self.canonical_to_token[canonical]
             
-            # 更新original到Token的映射（可能有多个original对应同一个canonical）
+            # 更新original到Token的映射
             if original not in self.original_to_token:
                 self.original_to_token[original] = existing_token
             
             return existing_token
         
-        # 生成新Token（基于canonical SMILES的哈希）
+        # 步骤3：生成新Token（基于canonical SMILES的哈希）
         hash_obj = hashlib.md5(canonical.encode('utf-8'))
         hash_hex = hash_obj.hexdigest()[:8]
         token = f"SMILES_{hash_hex}"
         
-        # 更新所有映射表
+        # 步骤4：更新内存映射表
         self.token_to_data[token] = {
             'original': original,
             'canonical': canonical
         }
         self.canonical_to_token[canonical] = token
         self.original_to_token[original] = token
+        
+        # 🆕 步骤5：持久化到存储
+        if self.token_store:
+            try:
+                # 存储 canonical → token 映射
+                self.token_store.set(
+                    f"canonical:{canonical}",
+                    {'token': token, 'original': original, 'canonical': canonical},
+                    ttl=None  # 永不过期
+                )
+                
+                # 存储 token → data 映射
+                self.token_store.set(
+                    f"token:{token}",
+                    {'original': original, 'canonical': canonical},
+                    ttl=None
+                )
+                
+                logger.debug(f"[TOKEN] 已持久化: {token} ← {canonical[:10]}...")
+            except Exception as e:
+                logger.error(f"[TOKEN] 持久化失败: {e}")
         
         if self.debug:
             print(f"[DEBUG] 生成Token: {original} → {canonical} → {token}")

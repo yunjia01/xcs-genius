@@ -32,6 +32,10 @@ class Settings:
     # 数据库配置
     DB_PATH: str = os.getenv("DB_PATH", "text_data.db")
     DB_POOL_SIZE: int = int(os.getenv("DB_POOL_SIZE", "5"))
+    DB_TIMEOUT: float = float(os.getenv("DB_TIMEOUT", "30.0"))
+    
+    # Redis配置（Token持久化）
+    REDIS_URL: str = os.getenv("REDIS_URL", "")  # 例如: redis://localhost:6379/0
     
     # 日志配置
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")

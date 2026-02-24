@@ -81,8 +81,19 @@ class QuotationAgent(ReActAgent):
         # 注意：AgentScope Studio功能已禁用，仅保留核心Agent功能
         # 如需启用Studio追踪，请在.env中设置 ENABLE_STUDIO=true
         
-        # 初始化SMILES保护器
-        self.protector = SMILESProtector(debug=False)
+        # 🆕 初始化Token持久化存储
+        token_store = None
+        try:
+            from xcs_genius.core.token_store import create_token_store
+            import os
+            redis_url = os.getenv("REDIS_URL")  # 例如: redis://localhost:6379/0
+            token_store = create_token_store(redis_url)
+            logger.info("[AGENT] ✅ Token持久化存储已初始化")
+        except Exception as e:
+            logger.warning(f"[AGENT] ⚠️  Token持久化初始化失败: {e}，使用内存存储")
+        
+        # 初始化SMILES保护器（带持久化支持）
+        self.protector = SMILESProtector(debug=False, token_store=token_store)
         protected_tools.set_protector(self.protector)
         
         # 初始化结果拦截器（双通道输出）
