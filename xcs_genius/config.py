@@ -30,7 +30,7 @@ class Settings:
     ENABLE_STUDIO: bool = os.getenv("ENABLE_STUDIO", "true").lower() == "true"
     
     # 数据库配置
-    DB_PATH: str = os.getenv("DB_PATH", "text_data.db")
+    DB_PATH: str = os.getenv("DB_PATH", "data/xcs_genius.db")
     DB_POOL_SIZE: int = int(os.getenv("DB_POOL_SIZE", "5"))
     DB_TIMEOUT: float = float(os.getenv("DB_TIMEOUT", "30.0"))
     

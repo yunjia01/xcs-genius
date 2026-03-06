@@ -5,6 +5,7 @@ import asyncio
 import logging
 import time
 import re
+import hashlib
 from typing import AsyncGenerator, Optional, Dict, Set
 
 from agentscope.message import Msg
@@ -181,11 +182,8 @@ def setup_agent_print_capture(agent, message_queue: asyncio.Queue):
     async def capture_print(msg: Msg, last: bool = True, **kwargs):
         """捕获print输出并推送到队列"""
         await message_queue.put((msg, last))
-        # 仍然调用原始print（用于日志）
-        if original_print and asyncio.iscoroutinefunction(original_print):
-            await original_print(msg, last, **kwargs)
-        elif original_print:
-            original_print(msg, last, **kwargs)
+        # ⭐ 不再调用original_print,避免终端日志泄露Agent名称和工具调用详情
+        # 所有内容通过消息队列流式发送给前端,不需要额外的print输出
     
     # 替换agent的print方法
     if hasattr(agent, 'print'):
@@ -247,7 +245,10 @@ def should_hide_tool_result(tool_name: str, output_text: str, is_last: bool = Fa
         "missing 1 required positional argument",  # ⭐ 缺少必需参数
         "missing 2 required positional arguments", # ⭐ 缺少多个参数
         "Error binding parameter",                 # SQLite参数绑定错误
-        "probably unsupported type"                # 不支持的类型
+        "probably unsupported type",               # 不支持的类型
+        "near \"or\": syntax error",               # SQL语法错误(or关键字)
+        "near \"in\": syntax error",               # SQL语法错误(in关键字)
+        "syntax error",                            # 通用SQL语法错误
     ]
     
     for pattern in error_patterns:
@@ -255,7 +256,27 @@ def should_hide_tool_result(tool_name: str, output_text: str, is_last: bool = Fa
             logger.debug(f"[FILTER] 隐藏错误消息（模式匹配）: {output_text[:80]}...")
             return True
     
-    # 5. 隐藏空内容
+    # 🆕 5. 隐藏重复的预览操作（LLM稳健机制的重复尝试）
+    # 如果不是最终消息,且内容是预览(包含"预览"、"确认删除请回复"等),则隐藏
+    if not is_last:
+        preview_indicators = [
+            "⚠️ 删除预览",
+            "⚠️ 更新预览", 
+            "⚠️ **更新预览**",
+            "确认删除请回复",
+            "💡 如需执行更新，请回复",
+            "⏳ 操作预览已展示",
+            "⚠️ 更新预览已展示",
+            "❓ **如何处理？**",
+            "⏳ 预扫描已完成",
+        ]
+        
+        for indicator in preview_indicators:
+            if indicator in output_text:
+                logger.info(f"[FILTER] ✅ 隐藏重复预览（LLM稳健机制）: {output_text[:50]}...")
+                return True
+    
+    # 6. 隐藏空内容
     if not output_text or not output_text.strip():
         logger.debug(f"[FILTER] 隐藏空内容")
         return True
@@ -289,13 +310,24 @@ def extract_text_from_content_blocks(
     """
     current_text_content = ""
     
+    # 🆕 P0修复：从Agent实例检查队列消费标记（跨函数调用持久化状态）
+    # 原因：同一个HTTP请求中会多次调用此函数，需要跨调用共享状态
+    if hasattr(agent, '_queue_consumed_this_turn'):
+        queue_consumed = agent._queue_consumed_this_turn
+        logger.debug(f"[QUEUE_STATE] 检测到队列已消费标记: {queue_consumed}")
+    else:
+        queue_consumed = False
+        logger.debug("[QUEUE_STATE] 首次调用，初始化 queue_consumed=False")
+    
     for block in content_blocks:
         if isinstance(block, dict):
             block_type = block.get("type", "")
             
-            # Text内容 - 直接累加
+            # Text内容
             if block_type == "text":
                 text_content = block.get("text", "")
+                if queue_consumed:
+                    continue
                 current_text_content += text_content
             
             # Tool use - react_database暂时不显示工具调用
@@ -337,8 +369,19 @@ def extract_text_from_content_blocks(
                     
                     agent._user_channel_queue.clear()
                     
+                    # 🆕 P0修复：持久化标记到Agent实例（跨函数调用共享状态）
+                    agent._queue_consumed_this_turn = True
+                    queue_consumed = True  # 保持局部变量（用于当前函数内的后续检查）
+                    logger.info(f"[QUEUE_STATE] ✅ 已设置队列消费标记（持久化到Agent实例）")
+                    
                     # ⚠️ 跳过tool_result的output（那是LLM看到的脱敏版本）
                     # LLM已在memory中获取，不需要再发送给前端
+                    continue
+                
+                # 🆕 P0修复: 如果已从队列消费，跳过所有后续tool_result的降级处理
+                # 原因: 避免同一个工具调用的结果被重复输出（队列已包含完整数据）
+                if queue_consumed:
+                    logger.info(f"[TOOL_RESULT] 跳过降级处理（已从用户队列获取完整数据）")
                     continue
                 
                 # 如果没有用户队列数据，回退到原有逻辑（处理tool_result的output）
@@ -508,6 +551,14 @@ async def stream_quotation_agent_response(
     try:
         logger.info(f"[STREAM] 开始处理请求 request_id={request_id}")
         
+        # ⭐ 步骤0：设置会话上下文 + 递增操作守卫轮次
+        # 使用稳定的对话级标识符（context_path），而非每次变化的 request_id
+        # 这样 guard 在 Turn 1 注册的预览，Turn 2 才能正确找到并验证
+        from xcs_genius.core import operation_guard
+        guard_session_id = getattr(agent, 'context_path', None) or "_default_guard_session"
+        operation_guard.set_session(guard_session_id)
+        operation_guard.new_turn()
+        
         # ⭐ 步骤1：创建消息队列
         message_queue = asyncio.Queue()
         
@@ -515,10 +566,18 @@ async def stream_quotation_agent_response(
         capture_print, original_print = setup_agent_print_capture(agent, message_queue)
         logger.info("[STREAM] ✅ 消息队列和print捕获已设置")
         
+        # 🆕 P0修复：清理上次请求的队列消费标记（确保每次请求独立）
+        if hasattr(agent, '_queue_consumed_this_turn'):
+            delattr(agent, '_queue_consumed_this_turn')
+            logger.debug("[STREAM] 🗑️ 已清理上次请求的队列消费标记")
+        
         # 跟踪内容和流式状态
         previous_text_content = ""
         seen_tool_ids: Set[str] = set()
         has_content = False
+        
+        # 🆕 跟踪已显示的预扫描（避免向用户重复显示）
+        shown_prescans: Set[str] = set()  # 存储已显示的预扫描文件哈希
         
         # 心跳跟踪（保持连接活跃）
         heartbeat_interval = 60.0  # 秒
@@ -530,16 +589,47 @@ async def stream_quotation_agent_response(
         warning_timeout = 180.0  # 3分钟警告阈值
         warning_sent = False
         
-        # ⭐ 步骤3：输入脱敏并异步启动Agent任务
-        # 🔒 使用 process_message() 确保SMILES脱敏生效
-        masked_input, detected = agent.protector.mask_input(user_message)
+        # ⭐ 步骤3：表单提交检测 + 输入脱敏 + 异步启动Agent任务
+        form_submission_detected = False
         
-        if detected:
-            logger.info(f"[STREAM] 🔒 已保护 {len(detected)} 个SMILES数据")
-            for item in detected:
-                logger.debug(f"  {item['original'][:20]}... → {item['token']}")
+        stripped_msg = user_message.strip()
+        if stripped_msg.startswith('{"fields":[') or stripped_msg.startswith('{"fields" :['):
+            try:
+                form_json = json.loads(stripped_msg)
+                if "fields" in form_json and isinstance(form_json["fields"], list):
+                    form_data = {}
+                    for field_obj in form_json["fields"]:
+                        fname = field_obj.get("field", "")
+                        fvalue = field_obj.get("value", "")
+                        if fname and fname != "_hint" and fvalue not in (None, ""):
+                            form_data[fname] = fvalue
+                    
+                    if form_data:
+                        from xcs_genius.core import tool_interceptor
+                        tool_interceptor._has_pending_form = True
+                        tool_interceptor._cached_form_data = form_data
+                        form_submission_detected = True
+                        logger.info(f"[STREAM] 📋 检测到表单提交，已注入 {len(form_data)} 个字段到拦截器")
+                        for k, v in form_data.items():
+                            logger.info(f"[STREAM]   {k}: {str(v)[:60]}")
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                logger.warning(f"[STREAM] 表单JSON解析失败，按普通消息处理: {e}")
         
-        # 使用脱敏后的消息
+        if form_submission_detected:
+            masked_input = (
+                "[FORM_SUBMISSION] ⚠️ **强制指令**：用户已提交表单数据。\n\n"
+                "**必须调用工具**：form_insert_record(smiles=\"...\", confirm_duplicate=True)\n"
+                "**禁止调用**：smart_insert_record / insert_record（表单场景禁用）\n\n"
+                "💡 表单数据已由系统自动注入到 tool_interceptor，工具会自动读取。"
+            )
+            logger.info("[STREAM] ✅ 表单消息已替换为强制指令，跳过SMILES脱敏")
+        else:
+            masked_input, detected = agent.protector.mask_input(user_message)
+            if detected:
+                logger.info(f"[STREAM] 🔒 已保护 {len(detected)} 个SMILES数据")
+                for item in detected:
+                    logger.debug(f"  {item['original'][:20]}... → {item['token']}")
+        
         agent_task = asyncio.create_task(agent(Msg(name="用户", content=masked_input, role="user")))
         logger.info("[STREAM] ✅ Agent任务已异步启动")
         
@@ -577,21 +667,45 @@ async def stream_quotation_agent_response(
                     if incremental_content:
                         has_content = True
                         
-                        # 🆕 后处理：去除LLM输出中残留的UUID后缀（提升用户体验）
-                        import re
-                        uuid_pattern = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)'
-                        incremental_content = re.sub(uuid_pattern, r'\1', incremental_content)
+                        # 🆕 检测并过滤重复的预扫描结果
+                        should_show = True
+                        if "📊 Excel数据预扫描结果" in incremental_content or "预扫描结果" in incremental_content:
+                            import hashlib
+                            # 提取文件路径作为预扫描标识
+                            file_match = re.search(r'文件:\s*([^\n]+)', incremental_content)
+                            if file_match:
+                                file_path = file_match.group(1).strip()
+                                # 简化文件路径（去除UUID）
+                                simple_name = re.sub(r'_[0-9a-f-]{36}', '', file_path)
+                                # 生成哈希
+                                prescan_hash = hashlib.md5(simple_name.encode()).hexdigest()[:8]
+                                
+                                if prescan_hash in shown_prescans:
+                                    # 这是重复的预扫描，不向用户显示
+                                    should_show = False
+                                    logger.info(f"[STREAM] 🔇 隐藏重复预扫描: {simple_name}")
+                                else:
+                                    # 首次预扫描，记录并显示
+                                    shown_prescans.add(prescan_hash)
+                                    logger.info(f"[STREAM] 📊 显示预扫描结果: {simple_name}")
                         
-                        logger.info(f"[STREAM] 发送增量内容，长度: {len(incremental_content)}")
-                        
-                        async for sse_chunk in stream_content_chunks(
-                            content=incremental_content,
-                            request_id=request_id,
-                            status="running",
-                            chunk_size=50
-                        ):
-                            yield sse_chunk
-                            last_send_time = time.time()
+                        if should_show:
+                            # 🆕 后处理：去除LLM输出中残留的UUID后缀（提升用户体验）
+                            uuid_pattern = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)'
+                            incremental_content = re.sub(uuid_pattern, r'\1', incremental_content)
+                            
+                            logger.info(f"[STREAM] 发送增量内容，长度: {len(incremental_content)}")
+                            
+                            async for sse_chunk in stream_content_chunks(
+                                content=incremental_content,
+                                request_id=request_id,
+                                status="running",
+                                chunk_size=50
+                            ):
+                                yield sse_chunk
+                                last_send_time = time.time()
+                        else:
+                            logger.debug(f"[STREAM] 已跳过重复内容，长度: {len(incremental_content)}")
                         
                         # 更新previous_text
                         previous_text_content = current_text_content
@@ -670,7 +784,7 @@ async def stream_quotation_agent_response(
         # ⭐ 步骤5：等待Agent任务完成（避免已取消的任务）
         try:
             response = await agent_task
-            logger.info("[STREAM] ✅ Agent任务执行完成")
+            logger.info(f"[STREAM] ✅ Agent任务执行完成, response类型={type(response)}, has_content={has_content}")
         except asyncio.CancelledError:
             logger.warning("[STREAM] Agent任务已被取消（超时中断）")
             raise  # 重新抛出，让外层异常处理
@@ -688,30 +802,90 @@ async def stream_quotation_agent_response(
         
         # 处理最终响应（如果还没发送任何内容）
         if not has_content and isinstance(response, Msg):
-            # 从最终响应提取内容
-            if hasattr(response, 'content'):
-                if isinstance(response.content, str):
-                    content = response.content
-                elif isinstance(response.content, list):
-                    texts = []
-                    for block in response.content:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            texts.append(block.get("text", ""))
-                    content = '\n'.join(texts)
-                else:
-                    content = str(response.content)
-            else:
-                content = str(response)
+            logger.info(f"[STREAM] 🔍 准备发送最终响应, response.content={response.content if hasattr(response, 'content') else 'N/A'}")
             
-            if content:
-                logger.info(f"[STREAM] 发送最终响应，长度: {len(content)}")
+            # 🚨 空响应拦截机制
+            response_is_empty = False
+            if hasattr(response, 'content'):
+                if isinstance(response.content, list) and len(response.content) == 0:
+                    response_is_empty = True
+                elif isinstance(response.content, str) and not response.content.strip():
+                    response_is_empty = True
+            
+            if response_is_empty:
+                logger.error("[STREAM] ❌ 检测到LLM返回空响应，启用兜底机制")
+                
+                # 分析可能的原因
+                possible_reasons = []
+                
+                # 检测重复预扫描模式
+                prescan_count = 0
+                for msg in getattr(agent.memory, '_content', [])[-10:]:  # 检查最近10条消息
+                    msg_content = str(msg)
+                    if "📊 Excel数据预扫描结果" in msg_content or "预扫描结果" in msg_content:
+                        prescan_count += 1
+                
+                if prescan_count >= 2:
+                    possible_reasons.append("历史对话中存在重复的预扫描结果")
+                
+                if len(getattr(agent.memory, '_content', [])) > 10:
+                    possible_reasons.append("对话历史较长，可能存在信息混淆")
+                
+                # 构建兜底错误消息
+                fallback_message = "⚠️ 系统处理异常\n\n"
+                fallback_message += "抱歉，系统无法处理您的请求。\n\n"
+                
+                if possible_reasons:
+                    fallback_message += "**可能的原因**:\n"
+                    for i, reason in enumerate(possible_reasons, 1):
+                        fallback_message += f"{i}. {reason}\n"
+                    fallback_message += "\n"
+                
+                fallback_message += "**建议操作**:\n"
+                fallback_message += "1. 开启新会话重试（点击右上角'新对话'）\n"
+                fallback_message += "2. 简化您的请求，避免重复操作\n"
+                fallback_message += "3. 如问题持续出现，请联系管理员\n\n"
+                fallback_message += "💡 **提示**: 如果您在重复上传相同的Excel文件，系统可能已经处理过该文件。"
+                
+                logger.info(f"[STREAM] 发送兜底错误消息，长度: {len(fallback_message)}")
+                
                 async for sse_chunk in stream_content_chunks(
-                    content=content,
+                    content=fallback_message,
                     request_id=request_id,
-                    status="running",
+                    status="error",
                     chunk_size=50
                 ):
                     yield sse_chunk
+                
+                has_content = True  # 标记为已有内容
+            else:
+                # 正常处理响应
+                # 从最终响应提取内容
+                if hasattr(response, 'content'):
+                    if isinstance(response.content, str):
+                        content = response.content
+                    elif isinstance(response.content, list):
+                        texts = []
+                        for block in response.content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                texts.append(block.get("text", ""))
+                        content = '\n'.join(texts)
+                    else:
+                        content = str(response.content)
+                else:
+                    content = str(response)
+                
+                if content:
+                    logger.info(f"[STREAM] 发送最终响应，长度: {len(content)}")
+                    async for sse_chunk in stream_content_chunks(
+                        content=content,
+                        request_id=request_id,
+                        status="running",
+                        chunk_size=50
+                    ):
+                        yield sse_chunk
+        else:
+            logger.warning(f"[STREAM] ⚠️ 跳过最终响应: has_content={has_content}, isinstance(response, Msg)={isinstance(response, Msg)}, response={response}")
         
         # 发送完成状态
         yield format_curve_sse(
@@ -742,3 +916,13 @@ async def stream_quotation_agent_response(
         # 确保恢复原始print
         if original_print and hasattr(agent, 'print'):
             agent.print = original_print
+        
+        # 清理表单拦截器状态（防止残留影响后续请求）
+        try:
+            from xcs_genius.core import tool_interceptor
+            if tool_interceptor._has_pending_form:
+                logger.info("[STREAM] 🧹 清理表单拦截器状态")
+                tool_interceptor._has_pending_form = False
+                tool_interceptor._cached_form_data = None
+        except Exception:
+            pass

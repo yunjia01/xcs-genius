@@ -10,6 +10,7 @@
 """
 import sqlite3
 import os
+import re
 import logging
 import shutil
 from datetime import datetime
@@ -18,15 +19,49 @@ from agentscope.tool import ToolResponse
 from agentscope.message import TextBlock
 
 # 配置日志系统
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('database_operations.log', encoding='utf-8'),
-        logging.StreamHandler()
-    ]
-)
+# ⚠️ 使用线程安全的RotatingFileHandler替代FileHandler
+# 避免并发写入时的字符覆盖问题
+from logging.handlers import RotatingFileHandler
+
+# 只在未配置时设置（避免与server.py冲突）
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        handlers=[
+            RotatingFileHandler(
+                'database_operations.log',
+                encoding='utf-8',
+                maxBytes=50*1024*1024,  # 50MB
+                backupCount=3,
+                delay=False  # 立即打开文件，避免延迟写入
+            ),
+            logging.StreamHandler()
+        ]
+    )
+
 logger = logging.getLogger(__name__)
+
+# 🆕 上下文变量: 当前会话的预览缓存（从 shared_state 导入，避免循环导入）
+from xcs_genius.core.shared_state import current_session_preview_cache
+
+def _get_session_cache() -> dict:
+    """获取当前会话的预览缓存
+    
+    这个函数通过contextvars获取当前会话的缓存,确保不同会话的缓存互不干扰。
+    
+    Returns:
+        dict: 当前会话的缓存字典 {cache_key: {'data': ..., 'timestamp': ..., 'operation': ...}}
+    """
+    try:
+        cache = current_session_preview_cache.get()
+        if cache is None:
+            logger.warning("[CACHE] ⚠️ 当前会话缓存为None,返回空字典")
+            return {}
+        return cache
+    except LookupError:
+        logger.warning("[CACHE] ⚠️ 无法获取当前会话缓存(LookupError),返回空字典")
+        return {}
 
 # ==================== 文件字段配置 ====================
 # 所有需要特殊处理的文件字段（追加模式、归档、链接生成）
@@ -39,7 +74,148 @@ FILE_FIELD_LABELS = {
     "final_report_files": "Final Report",
     "other_files": "其他附件"
 }
+
+EXPORT_EXCLUDE_FIELDS = {"canonical_smiles"}
+
+TIME_DISPLAY_FIELDS = {"application_time", "quotation_time", "project_start_time"}
 # ===================================================
+
+
+# ==================== Excel 导出辅助函数 ====================
+def _export_query_to_excel(records: List[dict], fields: List[str], table: str) -> Optional[tuple]:
+    """将查询结果导出为 Excel 文件
+    
+    Args:
+        records: 字典列表（每条记录）
+        fields: 数据库字段名列表
+        table: 表名
+        
+    Returns:
+        (文件绝对路径, 文件名) 或 None
+    """
+    try:
+        import openpyxl
+    except ImportError:
+        logger.warning("[EXPORT] openpyxl 未安装，跳过 Excel 导出")
+        return None
+
+    export_dir = "/opt/nfs-share/exports"
+    os.makedirs(export_dir, exist_ok=True)
+
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    filename = f"export_{ts}.xlsx"
+    filepath = os.path.join(export_dir, filename)
+
+    export_fields = [f for f in fields if f not in EXPORT_EXCLUDE_FIELDS]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "查询结果"
+    ws.append(export_fields)
+
+    id_col_idx = (export_fields.index('id') + 1) if 'id' in export_fields else None
+
+    uuid_pat = re.compile(r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$')
+
+    for row_idx, record in enumerate(records, start=2):
+        for col_idx, f in enumerate(export_fields, start=1):
+            val = record.get(f, '')
+            if f == 'is_deal':
+                val = '已成单' if val == 1 else '未成单'
+            elif f == 'synthesis_status':
+                val = val if val in ('未合成', '已完成') else 'N/A'
+            elif f in FILE_FIELDS:
+                try:
+                    import json as _json
+                    flist = _json.loads(val) if isinstance(val, str) else (val or [])
+                    clean_names = []
+                    for fn in flist:
+                        bn = os.path.basename(fn)
+                        m = uuid_pat.search(bn)
+                        if m:
+                            bn = bn[:m.start()] + m.group(1)
+                        clean_names.append(bn)
+                    val = ', '.join(clean_names) if clean_names else ''
+                except Exception:
+                    val = str(val) if val else ''
+            elif f in TIME_DISPLAY_FIELDS:
+                val = str(val)[:10] if val else ''
+            elif val is None:
+                val = ''
+            cell = ws.cell(row=row_idx, column=col_idx, value=str(val) if f == 'id' else val)
+            if col_idx == id_col_idx:
+                cell.data_type = 's'
+                cell.number_format = '@'
+
+    wb.save(filepath)
+    logger.info(f"[EXPORT] ✅ Excel 导出成功: {filepath} ({len(records)} 条记录)")
+    return filepath, filename
+
+
+def _export_attachments_zip(records: List[dict]) -> Optional[tuple]:
+    """将查询结果中的所有附件打包为 zip（按 record_id 分子目录）
+
+    zip 内结构: {record_id}/{clean_filename}
+    同一物理文件只打包一次（基于物理路径去重）
+
+    Returns:
+        (zip路径, zip文件名, 文件总数) 或 None（无附件时）
+    """
+    import zipfile
+    import json as _json
+
+    export_dir = "/opt/nfs-share/exports"
+    os.makedirs(export_dir, exist_ok=True)
+
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    zip_filename = f"attachments_{ts}.zip"
+    zip_path = os.path.join(export_dir, zip_filename)
+
+    uuid_pat = re.compile(
+        r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
+    )
+
+    seen_paths = set()
+    entries = []
+
+    for record in records:
+        record_id = str(record.get('id', ''))
+        if not record_id:
+            continue
+        for field in FILE_FIELDS:
+            raw = record.get(field, '[]')
+            try:
+                flist = _json.loads(raw) if isinstance(raw, str) else (raw or [])
+            except Exception:
+                continue
+            for fn in flist:
+                if not fn:
+                    continue
+                phys = _find_file_in_nfs(fn, record_id)
+                if not phys or phys in seen_paths:
+                    continue
+                seen_paths.add(phys)
+                dn = os.path.basename(fn)
+                m = uuid_pat.search(dn)
+                if m:
+                    dn = dn[:m.start()] + m.group(1)
+                arcname = f"{record_id}/{dn}"
+                entries.append((arcname, phys))
+
+    if not entries:
+        return None
+
+    try:
+        with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for arcname, phys in entries:
+                zf.write(phys, arcname)
+        logger.info(f"[EXPORT] ✅ 附件zip导出: {zip_path} ({len(entries)}个文件)")
+        return zip_path, zip_filename, len(entries)
+    except Exception as e:
+        logger.warning(f"[EXPORT] 附件zip导出失败: {e}")
+        return None
+# ===================================================
+
 
 # ==================== 文件操作辅助函数 ====================
 def _find_file_in_nfs(filename: str, record_id: str = None) -> Optional[str]:
@@ -109,14 +285,12 @@ def _find_file_in_nfs(filename: str, record_id: str = None) -> Optional[str]:
         if _agent and hasattr(_agent, 'context_path'):
             context_path = _agent.context_path
             if context_path:
-                # 检查 projects 子目录
-                session_dir = Path(context_path) / "projects"
-                if session_dir.exists():
-                    import glob as glob_module
-                    # 递归搜索所有子目录
-                    matches = list(session_dir.rglob(glob_pattern))
-                    if matches:
-                        return str(matches[0])
+                for subdir in ["projects", "uploads"]:
+                    session_dir = Path(context_path) / subdir
+                    if session_dir.exists():
+                        matches = list(session_dir.rglob(glob_pattern))
+                        if matches:
+                            return str(matches[0])
     except:
         pass
     
@@ -134,7 +308,7 @@ def _find_file_in_nfs(filename: str, record_id: str = None) -> Optional[str]:
     return None
 
 
-def _archive_attachments(files: List[str], record_id: str, field_name: str):
+def _archive_attachments(files: List[str], record_id: str, field_name: str) -> List[str]:
     """将临时目录的文件归档到全局永久目录
     
     归档路径: /opt/nfs-share/attachments/{record_id}/{filename}
@@ -143,13 +317,18 @@ def _archive_attachments(files: List[str], record_id: str, field_name: str):
         files: 文件路径列表（可能是完整路径或纯文件名）
         record_id: 记录ID
         field_name: 字段名（用于日志）
+    
+    Returns:
+        List[str]: 成功归档的文件名列表（清理后的文件名，带扩展名）
     """
     import os
     import shutil
     from pathlib import Path
     
+    archived_files = []  # 记录成功归档的文件名
+    
     if not files:
-        return
+        return archived_files
     
     # 创建全局永久目录
     global_dir = Path(f"/opt/nfs-share/attachments/{record_id}")
@@ -157,7 +336,8 @@ def _archive_attachments(files: List[str], record_id: str, field_name: str):
     
     for file_input in files:
         try:
-            # 智能判断：是完整路径还是纯文件名
+            if isinstance(file_input, dict):
+                file_input = file_input.get("link", file_input.get("label", ""))
             file_path = Path(file_input)
             
             if file_path.is_absolute():
@@ -198,20 +378,321 @@ def _archive_attachments(files: List[str], record_id: str, field_name: str):
             # 目标路径（使用去除UUID后的文件名）
             dest_path = global_dir / clean_filename
             
-            # 如果目标文件已存在且内容相同，跳过
+            # 如果目标文件已存在且内容相同,跳过物理复制,但仍记录为成功
             if dest_path.exists():
                 import filecmp
                 if filecmp.cmp(source_path, dest_path, shallow=False):
                     logger.info(f"[ARCHIVE] ⏭️ 文件已存在且相同: {clean_filename}")
+                    # 🔧 关键修复：即使跳过物理复制，也要记录文件名（用于数据库更新）
+                    archived_files.append(clean_filename)
                     continue
             
             # 复制文件
             shutil.copy2(source_path, dest_path)
             logger.info(f"[ARCHIVE] ✅ 文件已归档: {original_filename} -> {clean_filename} ({dest_path})")
             
+            # 记录成功归档的文件名（使用清理后的文件名）
+            archived_files.append(clean_filename)
+            
         except Exception as e:
             logger.error(f"[ARCHIVE] ❌ 归档失败 ({original_filename}): {e}")
             # 不抛出异常，继续处理下一个文件
+    
+    return archived_files
+
+
+def _infer_extension_from_archived_file(filename: str, record_id: str) -> Optional[str]:
+    """从已归档的文件推断扩展名
+    
+    用于文件已存在于attachments目录时,推断其完整文件名(含扩展名)
+    
+    Args:
+        filename: 文件名(可能无扩展名,如"报价1")
+        record_id: 记录ID
+    
+    Returns:
+        带扩展名的文件名,如"报价1.doc",找不到返回None
+    
+    Example:
+        >>> _infer_extension_from_archived_file("报价1", "202602260013")
+        "报价1.doc"
+    """
+    from pathlib import Path
+    
+    attach_dir = Path(f"/opt/nfs-share/attachments/{record_id}")
+    
+    if not attach_dir.exists():
+        return None
+    
+    # 如果已有扩展名,直接检查是否存在
+    if '.' in filename:
+        file_path = attach_dir / filename
+        if file_path.exists():
+            return filename
+    
+    # 无扩展名,尝试模糊匹配
+    base_name = filename.split('.')[0] if '.' in filename else filename
+    
+    for file_path in attach_dir.iterdir():
+        # 匹配策略: 文件名相同(忽略扩展名)
+        if file_path.stem == base_name:
+            return file_path.name
+    
+    return None
+
+
+def _match_and_archive_file(
+    filename: str, 
+    attachments_dir: str, 
+    record_id: str, 
+    field_name: str
+) -> Optional[str]:
+    """
+    从指定目录匹配文件并归档（用于Excel批量导入）
+    
+    支持智能匹配：
+    1. 精确匹配优先（如 "报价.pdf" → "报价.pdf"）
+    2. 模糊匹配支持UUID后缀（如 "报价.pdf" → "报价_xxx-uuid-xxx.pdf"）
+    3. 支持子目录（如 "客户A/报价.pdf"）
+    
+    Args:
+        filename: 文件名（来自Excel，如 "客户A-报价.pdf" 或 "客户A/报价.pdf"）
+        attachments_dir: 附件临时目录（如 "/opt/nfs-share/upload-batch-20260226/"）
+        record_id: 记录ID（如 "202602260001"）
+        field_name: 字段名（如 "quotation_files"）
+    
+    Returns:
+        成功返回文件名，失败返回None
+    
+    示例：
+        _match_and_archive_file(
+            filename="客户A-报价.pdf",
+            attachments_dir="/opt/nfs-share/upload-batch/",
+            record_id="202602260001",
+            field_name="quotation_files"
+        )
+    """
+    from pathlib import Path
+    import glob
+    
+    # Step 1: 尝试精确匹配（无UUID后缀）
+    source_path = Path(attachments_dir) / filename
+    
+    if source_path.exists():
+        logger.info(f"[EXCEL_ARCHIVE] ✅ 精确匹配: {filename}")
+        try:
+            archived = _archive_attachments(
+                files=[str(source_path)],
+                record_id=record_id,
+                field_name=field_name
+            )
+            if archived:
+                logger.info(f"[EXCEL_ARCHIVE] ✅ 归档成功: {filename} → {archived[0]}")
+                return archived[0]  # 返回归档后的文件名（带扩展名）
+            else:
+                # 🔧 关键修复: 即使_archive_attachments返回空(文件已存在被跳过)
+                # 也要尝试从已归档文件推断扩展名
+                logger.info(f"[EXCEL_ARCHIVE] ⚙️ 归档返回空,尝试从已归档文件推断扩展名: {filename}")
+                inferred_name = _infer_extension_from_archived_file(filename, record_id)
+                if inferred_name:
+                    logger.info(f"[EXCEL_ARCHIVE] ✅ 推断成功: {filename} → {inferred_name}")
+                    return inferred_name
+                logger.warning(f"[EXCEL_ARCHIVE] ⚠️ 无法推断扩展名: {filename}")
+                return None
+        except Exception as e:
+            logger.error(f"[EXCEL_ARCHIVE] ❌ 归档失败: {filename} → {e}")
+            return None
+    
+    # Step 2: 🆕 模糊匹配（支持UUID后缀）
+    # 生成glob模式
+    parts = filename.rsplit('.', 1)
+    if len(parts) == 2:
+        base = parts[0]  # 如 "报价" 或 "客户A/报价"
+        ext = parts[1]   # 如 "pdf"
+        glob_pattern = f"{base}*.{ext}"  # 生成 "报价*.pdf"
+    else:
+        # 没有扩展名的情况
+        glob_pattern = f"{filename}*"
+    
+    # 在attachments_dir中搜索匹配的文件
+    pattern_path = str(Path(attachments_dir) / glob_pattern)
+    matches = glob.glob(pattern_path)
+    
+    if matches:
+        # 找到匹配的文件
+        # 排序：优先选择文件名最短的（更可能是原始文件）
+        matches.sort(key=lambda x: len(Path(x).name))
+        source_path = matches[0]
+        actual_filename = Path(source_path).name
+        
+        logger.info(
+            f"[EXCEL_ARCHIVE] ✅ 模糊匹配: {filename} → {actual_filename} "
+            f"(找到 {len(matches)} 个匹配)"
+        )
+        
+        try:
+            archived = _archive_attachments(
+                files=[str(source_path)],
+                record_id=record_id,
+                field_name=field_name
+            )
+            if archived:
+                logger.info(f"[EXCEL_ARCHIVE] ✅ 归档成功: {filename} → {archived[0]}")
+                return archived[0]  # 返回归档后的文件名（带扩展名）
+            else:
+                # 🔧 关键修复: 即使_archive_attachments返回空,也要推断扩展名
+                logger.info(f"[EXCEL_ARCHIVE] ⚙️ 归档返回空,尝试从已归档文件推断扩展名: {filename}")
+                inferred_name = _infer_extension_from_archived_file(filename, record_id)
+                if inferred_name:
+                    logger.info(f"[EXCEL_ARCHIVE] ✅ 推断成功: {filename} → {inferred_name}")
+                    return inferred_name
+                logger.warning(f"[EXCEL_ARCHIVE] ⚠️ 无法推断扩展名: {filename}")
+                return None
+        except Exception as e:
+            logger.error(f"[EXCEL_ARCHIVE] ❌ 归档失败: {actual_filename} → {e}")
+            return None
+    
+    # Step 3: 都找不到 - 提供详细的诊断信息
+    import os
+    dir_exists = os.path.exists(attachments_dir) if attachments_dir else False
+    
+    if dir_exists:
+        # 列出目录中的所有文件，帮助诊断
+        try:
+            all_files = os.listdir(attachments_dir)
+            logger.warning(
+                f"[EXCEL_ARCHIVE] ❌ 文件不存在: {filename} "
+                f"| 目录: {attachments_dir} "
+                f"| 目录文件数: {len(all_files)} "
+                f"| 示例文件: {all_files[:3] if all_files else '无'}"
+            )
+        except Exception as e:
+            logger.warning(
+                f"[EXCEL_ARCHIVE] ❌ 文件不存在且无法列出目录: {filename} "
+                f"| 目录: {attachments_dir} | 错误: {e}"
+            )
+    else:
+        logger.warning(
+            f"[EXCEL_ARCHIVE] ❌ 文件不存在（目录也不存在）: {filename} "
+            f"| 目录: {attachments_dir}"
+        )
+    
+    return None
+
+
+def _batch_archive_files_for_excel(
+    pending_archives: List[Dict], 
+    attachments_dir: str
+) -> Dict[str, Any]:
+    """
+    批量归档Excel导入的文件，并返回归档后的文件名映射（用于更新数据库）
+    
+    Args:
+        pending_archives: 待归档文件列表，格式：
+            [
+                {
+                    'record_id': '202602260001',
+                    'files': {
+                        'quotation_files': ['file1.pdf', 'file2.doc'],
+                        'qc_files': ['qc.xlsx']
+                    }
+                },
+                ...
+            ]
+        attachments_dir: 附件临时目录（如 "/opt/nfs-share/upload-batch-20260226/"）
+    
+    Returns:
+        归档统计信息：
+        {
+            'total': 总文件数,
+            'archived': 成功归档数,
+            'failed': 失败数,
+            'failed_details': [失败文件详情列表],
+            'filename_mapping': {  # 🆕 新增：文件名映射（Excel名 → 归档后的名）
+                'record_id': {
+                    'field_name': {
+                        '报价1': '报价1.doc',  # Excel中无扩展名 → 归档后有扩展名
+                        '报价2': '报价2.jpg'
+                    }
+                }
+            }
+        }
+    
+    示例：
+        stats = _batch_archive_files_for_excel(
+            pending_archives=[...],
+            attachments_dir="/opt/nfs-share/upload-batch/"
+        )
+        # stats = {'total': 15, 'archived': 13, 'failed': 2, ...}
+    """
+    total_files = 0
+    archived_files = 0
+    failed_files = []
+    filename_mapping = {}  # 🆕 记录文件名映射
+    
+    logger.info(f"[BATCH_ARCHIVE] 开始批量归档: {len(pending_archives)}条记录, 附件目录: {attachments_dir}")
+    
+    # 🆕 每处理10个文件输出一次进度
+    progress_interval = 10
+    
+    for item in pending_archives:
+        record_id = item['record_id']
+        files_dict = item['files']
+        
+        # 初始化该record的映射
+        if record_id not in filename_mapping:
+            filename_mapping[record_id] = {}
+        
+        for field_name, filenames in files_dict.items():
+            if field_name not in FILE_FIELDS:
+                continue
+            
+            # 初始化该字段的映射
+            if field_name not in filename_mapping[record_id]:
+                filename_mapping[record_id][field_name] = {}
+            
+            for filename in filenames:
+                total_files += 1
+                result = _match_and_archive_file(
+                    filename=filename,
+                    attachments_dir=attachments_dir,
+                    record_id=record_id,
+                    field_name=field_name
+                )
+                
+                if result:
+                    archived_files += 1
+                    # 🆕 记录文件名映射
+                    filename_mapping[record_id][field_name][filename] = result
+                    logger.debug(f"[BATCH_ARCHIVE] 映射: {filename} → {result}")
+                else:
+                    failed_files.append({
+                        'filename': filename,
+                        'record_id': record_id,
+                        'field': field_name
+                    })
+                
+                # 🆕 输出进度（每10个文件）
+                if total_files % progress_interval == 0:
+                    logger.info(
+                        f"[BATCH_ARCHIVE] 进度: {archived_files}/{total_files} "
+                        f"(成功率: {archived_files*100//total_files if total_files>0 else 0}%)"
+                    )
+    
+    logger.info(
+        f"[BATCH_ARCHIVE] 归档完成: "
+        f"总计={total_files}, 成功={archived_files}, 失败={len(failed_files)}"
+    )
+    
+    return {
+        'total': total_files,
+        'archived': archived_files,
+        'failed': len(failed_files),
+        'failed_details': failed_files,
+        'filename_mapping': filename_mapping  # 🆕 返回映射
+    }
+
+
 # =======================================================
 
 
@@ -267,7 +748,7 @@ import threading
 class DatabaseManager:
     """数据库连接管理器（支持连接池和WAL模式）"""
     
-    def __init__(self, db_path: str = "text_data.db", pool_size: int = 5):
+    def __init__(self, db_path: str = "data/xcs_genius.db", pool_size: int = 5):
         self.db_path = db_path
         self.pool_size = pool_size
         self.connection_pool = queue.Queue(maxsize=pool_size)
@@ -498,7 +979,7 @@ def _validate_business_rules(data: Dict[str, Any]) -> tuple[bool, Optional[str]]
     return True, None
 
 
-def _backup_for_operation(db_path: str = "text_data.db") -> Optional[str]:
+def _backup_for_operation(db_path: str = "data/xcs_genius.db") -> Optional[str]:
     """为操作备份数据库（单文件覆盖式）
     
     每次操作前调用此函数，会将当前数据库备份到固定文件 last_operation_backup.db
@@ -567,11 +1048,14 @@ def _load_last_operation() -> Optional[dict]:
 
 
 def _clear_last_operation():
-    """清除操作记录"""
+    """清除操作记录和备份文件"""
     try:
         if os.path.exists("last_operation.json"):
             os.remove("last_operation.json")
             logger.debug("[OPERATION] 已清除操作记录")
+        if os.path.exists("last_operation_backup.db"):
+            os.remove("last_operation_backup.db")
+            logger.debug("[OPERATION] 已清除备份文件")
     except Exception as e:
         logger.warning(f"[OPERATION] 清除操作记录失败: {str(e)}")
 
@@ -731,10 +1215,24 @@ def _build_where_clause(conditions: Dict[str, Any], table_name: str) -> tuple[st
     
     # 解析字段别名
     alias_map = build_alias_map(table_name)
+    schema = get_schema(table_name)
+    valid_fields = set(schema["fields"].keys()) if schema else set()
+    
+    known_operators = {"eq", "ne", "lt", "gt", "lte", "gte", "like", "in", "is_null", "is_not_null", "exact", "similarity", "similar"}
     resolved_conditions = {}
     for key, value in conditions.items():
-        actual_field = alias_map.get(key.lower(), key)
-        resolved_conditions[actual_field] = value
+        raw_base, raw_op = _parse_condition_field(key)
+        lookup_key = raw_base.lower()
+        resolved_base = alias_map.get(lookup_key, raw_base)
+        base_field = resolved_base
+        if valid_fields and base_field not in valid_fields:
+            logger.warning(f"[WHERE] 拒绝非法字段名: {key} → {base_field}")
+            continue
+        if raw_op in known_operators:
+            resolved_key = f"{resolved_base}__{raw_op}"
+        else:
+            resolved_key = resolved_base
+        resolved_conditions[resolved_key] = value
     
     where_parts = []
     params = []
@@ -747,9 +1245,9 @@ def _build_where_clause(conditions: Dict[str, Any], table_name: str) -> tuple[st
         if actual_field == "smiles":
             if operator == "similarity" or operator == "similar":
                 # 模糊检索：相似度检索
-                threshold = 0.2  # ⭐ 默认相似度阈值0.2
+                threshold = 0.3  # ⭐ 默认相似度阈值0.3
                 if isinstance(value, dict):
-                    threshold = value.get("threshold", 0.2)  # ⭐ 默认0.2
+                    threshold = value.get("threshold", 0.3)  # ⭐ 默认0.3
                     smiles_value = value.get("smiles", value)
                 else:
                     smiles_value = value
@@ -792,11 +1290,34 @@ def _build_where_clause(conditions: Dict[str, Any], table_name: str) -> tuple[st
         elif operator == "gte":
             where_parts.append(f"{actual_field} >= ?")
             params.append(value)
+        elif operator == "ne":
+            where_parts.append(f"{actual_field} != ?")
+            params.append(value)
+        elif operator == "in":
+            if isinstance(value, list):
+                if len(value) == 0:
+                    where_parts.append("1 = 0")
+                else:
+                    placeholders = ", ".join(["?"] * len(value))
+                    where_parts.append(f"{actual_field} IN ({placeholders})")
+                    params.extend(value)
+            else:
+                where_parts.append(f"{actual_field} = ?")
+                params.append(value)
+        elif operator == "is_null":
+            if value:
+                where_parts.append(f"({actual_field} IS NULL OR {actual_field} = '')")
+            else:
+                where_parts.append(f"({actual_field} IS NOT NULL AND {actual_field} != '')")
+        elif operator == "is_not_null":
+            if value:
+                where_parts.append(f"({actual_field} IS NOT NULL AND {actual_field} != '')")
+            else:
+                where_parts.append(f"({actual_field} IS NULL OR {actual_field} = '')")
         elif operator == "eq" or operator == field:
             where_parts.append(f"{actual_field} = ?")
             params.append(value)
         else:
-            # 默认精确匹配
             where_parts.append(f"{actual_field} = ?")
             params.append(value)
     
@@ -809,20 +1330,20 @@ def _match_single_smiles(
     all_records: List[tuple],
     fields: List[str],
     mode: str,
-    threshold: float = 0.2  # ⭐ 默认阈值0.2
+    threshold: float = 0.3  # ⭐ 默认阈值0.3
 ) -> Dict[str, Any]:
     """对单个SMILES执行相似度匹配（统一使用Tanimoto相似度）
     
     ⭐ 改进：
     1. 移除精确匹配优先逻辑，统一使用相似度计算
-    2. 限制返回前5条最相似的结果
+    2. 返回所有超过阈值的记录（按相似度降序，最多50条）
     
     Args:
         query_smiles: 查询的SMILES字符串
         all_records: 所有数据库记录
         fields: 字段列表
         mode: 匹配模式（已废弃，保留兼容性）
-        threshold: 相似度阈值（默认0.2）
+        threshold: 相似度阈值（默认0.3）
         
     Returns:
         Dict: {
@@ -873,15 +1394,24 @@ def _match_single_smiles(
             similarities.append(similarity)
             logger.debug(f"[SIMILARITY] ✅ 匹配成功（{similarity:.3f} >= {threshold}）")
     
-    # 按相似度降序排序，并限制返回前5条
+    # 按相似度降序排序，返回所有超过阈值的记录（最多50条保护）
+    total_matches = 0  # 🆕 记录总匹配数
     if filtered_results and similarities:
         # 将记录和相似度配对后排序
         paired = list(zip(filtered_results, similarities))
         paired.sort(key=lambda x: x[1], reverse=True)  # 按相似度降序
-        # 限制每个分子返回前5条最相似的结果
-        paired = paired[:5]
+        total_matches = len(paired)  # 🆕 保存总匹配数
+        
+        # 🆕 极端保护：最多返回50条（避免界面过载）
+        MAX_RETURN = 50
+        if len(paired) > MAX_RETURN:
+            logger.warning(f"[SIMILARITY] 匹配{len(paired)}条记录，限制返回前{MAX_RETURN}条（阈值{threshold}）")
+            paired = paired[:MAX_RETURN]
+        # 否则返回全部
+        
         filtered_results = [p[0] for p in paired]
         similarities = [p[1] for p in paired]
+        logger.info(f"[SIMILARITY] 返回{len(filtered_results)}条记录（总匹配{total_matches}条）")
     
     # 判断匹配类型
     if filtered_results:
@@ -895,6 +1425,7 @@ def _match_single_smiles(
         "matches": filtered_results,
         "match_type": match_type,
         "similarities": similarities,
+        "total_matches": total_matches,  # 🆕 添加总匹配数字段
         "errors": smiles_errors
     }
 
@@ -928,15 +1459,28 @@ def _query_by_smiles(
     cursor = conn.cursor()
     
     try:
+        # 🆕 保存原始输入映射 {canonical: original_input}
+        original_input_map = {}
+        
         # 1. 标准化所有SMILES并去重
         canonical_map = {}  # {canonical: [original_smiles]}
         invalid_smiles = []
         
         for smiles in smiles_list:
+            # 🆕 保存第一次见到这个SMILES的原始值
+            if smiles not in original_input_map.values():
+                original_for_this = smiles
+            else:
+                original_for_this = smiles
+            
             canonical, error = canonicalize_smiles(smiles)
             if not canonical:
                 invalid_smiles.append({"smiles": smiles, "error": error})
                 continue
+            
+            # 🆕 保存原始输入到canonical的映射
+            if canonical not in original_input_map:
+                original_input_map[canonical] = smiles  # 保存第一个原始输入
             
             if canonical not in canonical_map:
                 canonical_map[canonical] = []
@@ -946,7 +1490,7 @@ def _query_by_smiles(
             # 所有SMILES都无效
             error_msg = "所有SMILES都无法标准化\n\n"
             for item in invalid_smiles:
-                error_msg += f"- {item['smiles']}: {item['error']}\n"
+                error_msg += f"- `{item['smiles']}`: {item['error']}\n"
             conn.close()
             return _error_response(error_msg)
         
@@ -975,6 +1519,7 @@ def _query_by_smiles(
             )
             results_by_canonical[canonical] = {
                 "original_smiles": canonical_map[canonical],
+                "original_input": original_input_map.get(canonical, canonical),  # 🆕 添加原始输入
                 "matches": result["matches"],
                 "match_type": result["match_type"],
                 "similarities": result.get("similarities", []),
@@ -1082,11 +1627,21 @@ def _format_general_query_results_with_xcurve(
                 # 构建表格Markdown
                 table_md = "### 📋 数据详情\n\n"
                 
-                # ⭐ 显示全部字段（移除Structure列，Markdown表格不支持XCurve组件）
+                # ⭐ 显示全部字段 + Structure列（使用XCurve内联组件）
                 non_canonical_fields = [f for f in fields if f != 'canonical_smiles']
                 
-                # 表头 - Row + 所有字段
-                display_fields = ['Row'] + non_canonical_fields
+                # 表头 - Row + 所有字段 + Structure列（在smiles后）
+                if 'smiles' in non_canonical_fields:
+                    smiles_idx = non_canonical_fields.index('smiles')
+                    display_fields = (
+                        ['Row'] + 
+                        non_canonical_fields[:smiles_idx+1] +  # Row + ... + smiles
+                        ['Structure'] +                         # 🆕 Structure列
+                        non_canonical_fields[smiles_idx+1:]     # 其余字段
+                    )
+                else:
+                    # 如果没有smiles字段，不添加Structure列
+                    display_fields = ['Row'] + non_canonical_fields
                 
                 header = "| " + " | ".join(display_fields) + " |\n"
                 separator = "|" + "|".join(["---" for _ in display_fields]) + "|\n"
@@ -1111,38 +1666,49 @@ def _format_general_query_results_with_xcurve(
                             original_smiles = record.get('smiles', 'N/A')
                             if original_smiles and original_smiles != 'N/A':
                                 row_values.append(f"`{str(original_smiles)}`")
+                                
+                                # 🆕 添加Structure列（内联SMILES组件）
+                                canonical = record.get('canonical_smiles', original_smiles)
+                                if canonical and canonical != 'N/A':
+                                    # 使用Medium尺寸适配表格单元格
+                                    smiles_component = f'```data {{\"data_type\": \"smiles\", \"content\": {{\"value\": \"{canonical}\", \"ui_size\": \"Medium\"}}}}```'
+                                    row_values.append(smiles_component)
+                                else:
+                                    row_values.append('N/A')
                             else:
                                 row_values.append('N/A')
+                                row_values.append('N/A')  # Structure列也显示N/A
                         elif field == 'is_deal':
-                            # 成交状态用图标
                             value = record.get(field, 0)
                             row_values.append('✅' if value == 1 else '❌')
+                        elif field == 'synthesis_status':
+                            value = record.get(field, 'N/A')
+                            if value == '已完成':
+                                row_values.append('✅')
+                            elif value == '未合成':
+                                row_values.append('⏳')
+                            else:
+                                row_values.append('N/A')
                         elif field in FILE_FIELDS:
-                            # ⭐ 所有文件字段：单文件显示文件名，多文件显示数量
                             files_json = record.get(field, '[]')
                             try:
-                                import json as json_lib
+                                import json as json_lib, os, re
                                 files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
                                 if files and len(files) > 0:
-                                    if len(files) == 1:
-                                        # 单文件：查找文件真实路径，生成可点击的内联file_link组件
-                                        filename = files[0]
-                                        record_id = record.get('id', '')
-                                        file_path = _find_file_in_nfs(filename, record_id)
-                                        
-                                        if file_path:
-                                            # 提取纯文件名
-                                            import os
-                                            display_name = os.path.basename(filename)
-                                            
-                                            # 🆕 使用内联XCurve file_link组件（嵌入表格cell，不带图标）
-                                            row_values.append(f'```data {{\"data_type\": \"file_link\", \"content\": {{\"label\": \"{display_name}\", \"link\": \"{file_path}\", \"view\": \"outer\"}}}}```')
+                                    record_id = record.get('id', '')
+                                    uuid_pat = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
+                                    links = []
+                                    for filename in files:
+                                        fpath = _find_file_in_nfs(filename, record_id)
+                                        dn = os.path.basename(filename)
+                                        m = re.search(uuid_pat, dn)
+                                        if m:
+                                            dn = dn[:m.start()] + m.group(1)
+                                        if fpath:
+                                            links.append(f'```data {{"data_type":"file_link","content":{{"label":"{dn}","link":"{fpath}","view":"outer"}}}}```')
                                         else:
-                                            # 找不到文件，回退到纯文本
-                                            row_values.append(filename)
-                                    else:
-                                        # 多文件：显示数量
-                                        row_values.append(f"{len(files)}个文件")
+                                            links.append(f"❌ {dn}")
+                                    row_values.append("<br>".join(links))
                                 else:
                                     row_values.append('[]')
                             except Exception as e:
@@ -1154,7 +1720,6 @@ def _format_general_query_results_with_xcurve(
                             if value is None or value == '':
                                 row_values.append('N/A')
                             elif isinstance(value, float):
-                                # ⭐ 金额字段格式化（添加千分位）
                                 if field == 'quotation_amount':
                                     row_values.append(f"¥{value:,.1f}")
                                 else:
@@ -1162,9 +1727,10 @@ def _format_general_query_results_with_xcurve(
                             elif isinstance(value, int):
                                 row_values.append(str(value))
                             else:
-                                # 文本值，截断过长的内容
                                 value_str = str(value)
-                                if len(value_str) > 30:
+                                if field in TIME_DISPLAY_FIELDS and len(value_str) >= 10:
+                                    value_str = value_str[:10]
+                                elif len(value_str) > 30:
                                     value_str = value_str[:27] + "..."
                                 row_values.append(value_str)
                     
@@ -1172,7 +1738,7 @@ def _format_general_query_results_with_xcurve(
                 
                 # 分页提示（参考vast的简洁风格）
                 if offset + len(results) < total_count:
-                    table_md += f"\n💡 还有 {total_count - offset - len(results)} 条记录，使用 `offset={offset + len(results)}` 查看下一页\n"
+                    table_md += f"\n💡 还有 {total_count - offset - len(results)} 条记录，回复「下一页」查看更多\n"
                 
                 components.append({
                     "description": table_md,
@@ -1180,117 +1746,7 @@ def _format_general_query_results_with_xcurve(
                     "data": {}
                 })
                 
-                # ⭐ 3. 文件附件区域（表格下方显示所有文件字段的文件链接）
-                has_files = False
-                for record in formatted_results:
-                    for file_field in FILE_FIELDS:
-                        files_json = record.get(file_field, '[]')
-                        try:
-                            import json as json_lib
-                            files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                            if files and len(files) > 0:
-                                has_files = True
-                                break
-                        except:
-                            pass
-                    if has_files:
-                        break
-                
-                if has_files:
-                    # 从Agent获取context_path
-                    from xcs_genius.core.protected_tools import _agent
-                    context_path = getattr(_agent, 'context_path', None) if _agent else None
-                    
-                    if context_path:
-                        components.append({
-                            "description": "\n## 📎 相关文件",
-                            "type": "markdown",
-                            "data": {}
-                        })
-                        
-                        # 为每条有文件的记录添加文件链接（按文件字段分组）
-                        for record in formatted_results:
-                            record_id = record.get('id', 'Unknown')
-                            has_any_files = False
-                            
-                            # 检查这条记录是否有任何文件
-                            for file_field in FILE_FIELDS:
-                                files_json = record.get(file_field, '[]')
-                                try:
-                                    import json as json_lib
-                                    files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                                    if files and len(files) > 0:
-                                        has_any_files = True
-                                        break
-                                except:
-                                    pass
-                            
-                            if not has_any_files:
-                                continue
-                            
-                            # 记录标题
-                            components.append({
-                                "description": f"### 📋 记录 {record_id}",
-                                "type": "markdown",
-                                "data": {}
-                            })
-                            
-                            # 为每个文件字段添加文件链接（带字段标题）
-                            for file_field in FILE_FIELDS:
-                                files_json = record.get(file_field, '[]')
-                                try:
-                                    import json as json_lib
-                                    files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                                    if not files or len(files) == 0:
-                                        continue
-                                    
-                                    # 添加字段标题
-                                    field_label = FILE_FIELD_LABELS.get(file_field, file_field)
-                                    components.append({
-                                        "description": f"**{field_label}**:",
-                                        "type": "markdown",
-                                        "data": {}
-                                    })
-                                    
-                                    # 为每个文件添加下载链接
-                                    for filename in files:
-                                        # 查找文件真实路径
-                                        file_path = _find_file_in_nfs(filename, record_id)
-                                        if not file_path:
-                                            logger.warning(f"[QUERY] 文件未找到: {filename} (record_id={record_id})")
-                                            continue
-                                        
-                                        # 提取纯文件名（向后兼容：如果数据库存储的是完整路径）
-                                        import os
-                                        display_name = os.path.basename(filename)
-                                        
-                                        # 根据文件扩展名判断图标和预览模式
-                                        file_ext = display_name.split('.')[-1].lower() if '.' in display_name else ''
-                                        icon_map = {
-                                            'pdf': '📄', 'doc': '📝', 'docx': '📝',
-                                            'xls': '📊', 'xlsx': '📊', 'csv': '📊',
-                                            'ppt': '📊', 'pptx': '📊',
-                                            'png': '🖼️', 'jpg': '🖼️', 'jpeg': '🖼️', 'gif': '🖼️',
-                                            'txt': '📃', 'log': '📃'
-                                        }
-                                        icon = icon_map.get(file_ext, '📎')
-                                        
-                                        # 统一使用outer模式，点击后下载或在新标签页打开
-                                        # 不使用inner预览，避免图片直接显示无法点击的问题
-                                        view_mode = "outer"
-                                        
-                                        components.append({
-                                            "description": "",
-                                            "type": "file_link",
-                                            "data": {
-                                                "label": f"{icon} {display_name}",  # 只显示纯文件名
-                                                "link": file_path,  # 使用真实文件系统路径
-                                                "view": view_mode
-                                            }
-                                        })
-                                except Exception as e:
-                                    logger.warning(f"[QUERY] 处理文件链接失败 ({file_field}): {e}")
-                                    continue
+                # 附件已在表格内联显示，不再单独列出
             else:
                 components.append({
                     "description": "*未找到匹配的记录*\n\n",
@@ -1300,6 +1756,40 @@ def _format_general_query_results_with_xcurve(
             
             # ⭐ 不再输出JSON（避免大模型看到真实SMILES）
             # XCurve组件已包含所有可视化数据，前端可直接解析
+            
+            # 📥 Excel 下载链接
+            try:
+                export_result = _export_query_to_excel(formatted_results, fields, table)
+                if export_result:
+                    export_path, export_name = export_result
+                    components.append({
+                        "description": "",
+                        "type": "file_link",
+                        "data": {
+                            "label": f"📥 下载Excel ({len(formatted_results)}条记录)",
+                            "link": export_path,
+                            "view": "outer"
+                        }
+                    })
+            except Exception as e:
+                logger.warning(f"[QUERY] Excel导出失败: {e}")
+
+            # 📦 附件打包下载
+            try:
+                zip_result = _export_attachments_zip(formatted_results)
+                if zip_result:
+                    zip_path, _, file_count = zip_result
+                    components.append({
+                        "description": "",
+                        "type": "file_link",
+                        "data": {
+                            "label": f"📦 下载附件 ({file_count}个文件)",
+                            "link": zip_path,
+                            "view": "outer"
+                        }
+                    })
+            except Exception as e:
+                logger.warning(f"[QUERY] 附件zip导出失败: {e}")
             
             # 使用XCurve构建多组件响应
             logger.info(f"[QUERY] 使用XCurve表格输出 ({len(components)}个组件)")
@@ -1500,24 +1990,36 @@ def _format_smiles_query_results(
         # 将分子结果添加到JSON
         json_data["results"].append(molecule_json)
     
-    # 统计摘要（多分子时显示）
-    if is_multi:
-        output.append("=" * 50)
-        output.append("[INFO] 查询统计：")
+    # 统计摘要：始终生成 json_data["statistics"]，LLM 文本仅多分子时输出
+    all_similarities = []
+    for result in results_by_canonical.values():
+        if result["similarities"]:
+            all_similarities.extend(result["similarities"])
+    
+    if all_similarities:
+        exact_sims = [s for s in all_similarities if s == 1.0]
+        high_sims = [s for s in all_similarities if 0.95 <= s < 1.0]
+        medium_sims = [s for s in all_similarities if 0.85 <= s < 0.95]
+        low_sims = [s for s in all_similarities if threshold <= s < 0.85]
+        avg_sim = sum(all_similarities) / len(all_similarities)
         
-        # 收集所有相似度值
-        all_similarities = []
-        for result in results_by_canonical.values():
-            if result["similarities"]:
-                all_similarities.extend(result["similarities"])
+        json_data["statistics"] = {
+            "total_records": len(all_similarities),
+            "avg_similarity": round(avg_sim, 3),
+            "max_similarity": round(max(all_similarities), 3),
+            "min_similarity": round(min(all_similarities), 3),
+            "threshold": threshold,
+            "distribution": {
+                "exact_match": len(exact_sims),
+                "high_similarity": len(high_sims),
+                "medium_similarity": len(medium_sims),
+                "low_similarity": len(low_sims)
+            }
+        }
         
-        if all_similarities:
-            # 相似度分布统计
-            exact_sims = [s for s in all_similarities if s == 1.0]
-            high_sims = [s for s in all_similarities if 0.95 <= s < 1.0]
-            medium_sims = [s for s in all_similarities if 0.85 <= s < 0.95]
-            low_sims = [s for s in all_similarities if threshold <= s < 0.85]
-            
+        if is_multi:
+            output.append("=" * 50)
+            output.append("[INFO] 查询统计：")
             output.append(f"  总记录数: {len(all_similarities)}")
             output.append(f"  相似度分布:")
             if exact_sims:
@@ -1528,30 +2030,13 @@ def _format_smiles_query_results(
                 output.append(f"    • 相似度 0.85-0.95: {len(medium_sims)} 条")
             if low_sims:
                 output.append(f"    • 相似度 {threshold:.2f}-0.85: {len(low_sims)} 条")
-            
-            # 统计信息
-            avg_sim = sum(all_similarities) / len(all_similarities)
             output.append(f"  相似度统计:")
             output.append(f"    • 平均值: {avg_sim:.3f}")
             output.append(f"    • 最高值: {max(all_similarities):.3f}")
             output.append(f"    • 最低值: {min(all_similarities):.3f}")
             output.append(f"    • 阈值: {threshold:.3f}")
-            
-            # 添加到JSON
-            json_data["statistics"] = {
-                "total_records": len(all_similarities),
-                "avg_similarity": round(avg_sim, 3),
-                "max_similarity": round(max(all_similarities), 3),
-                "min_similarity": round(min(all_similarities), 3),
-                "threshold": threshold,
-                "distribution": {
-                    "exact_match": len(exact_sims),
-                    "high_similarity": len(high_sims),
-                    "medium_similarity": len(medium_sims),
-                    "low_similarity": len(low_sims)
-                }
-            }
-        
+    
+    if is_multi:
         if exact_count > 0:
             output.append(f"  最高相似度=1.000的分子数: {exact_count}")
         if similarity_count > 0:
@@ -1581,7 +2066,16 @@ def _format_smiles_query_results(
             if total_molecules == 1:
                 # 单分子查询，显示查询分子
                 first_canonical = list(results_by_canonical.keys())[0]
-                title_md += f"（查询分子: {first_canonical}）"
+                first_result = results_by_canonical[first_canonical]
+                original_input = first_result.get("original_input", first_canonical)  # 🆕 使用original_input
+                
+                # 🆕 同时显示原始输入和标准化SMILES
+                if original_input == first_canonical:
+                    # 输入已经是标准化格式
+                    title_md += f"（查询分子: `{first_canonical}`）"
+                else:
+                    # 输入和标准化不同，显示对比
+                    title_md += f"（查询分子: `{original_input}` → 标准化为 `{first_canonical}`）"
             else:
                 # 多分子查询
                 title_md += f"（{total_molecules} 个查询分子）"
@@ -1595,10 +2089,28 @@ def _format_smiles_query_results(
             
             # 2. 为每个分子创建可视化
             for idx, (canonical, result) in enumerate(results_by_canonical.items(), 1):
+                # 🆕 使用original_input而不是original_smiles[0]
+                original_input = result.get("original_input", canonical)
+                
+                # 🆕 调试日志
+                logger.info(f"[SMILES_DISPLAY] canonical={canonical[:50]}...")
+                logger.info(f"[SMILES_DISPLAY] original_input={original_input[:50] if len(original_input) > 50 else original_input}")
+                logger.info(f"[SMILES_DISPLAY] 是否相同={original_input == canonical}")
+                
                 # 2.1 分子结构可视化（简化标题）
                 section_title = f"### 🧪 查询分子" if total_molecules == 1 else f"### 🧪 分子 {idx}"
+                section_title += "\n\n"
+                
+                # 🆕 只有当输入和标准化不同时，才在文本中显示对比说明
+                # 对于CDXML查询（original == canonical），SMILES由type="smiles"组件自动显示，避免重复
+                if original_input != canonical:
+                    section_title += f"**输入SMILES**: `{original_input}`  \n"
+                    section_title += f"**标准化SMILES**: `{canonical}`  \n"
+                    section_title += "💡 *注: 两个SMILES表示同一分子，系统已自动标准化*\n\n"
+                # else: 不添加SMILES文本，由下方的type="smiles"组件自动显示
+                
                 components.append({
-                    "description": section_title + "\n\n",
+                    "description": section_title,
                     "type": "smiles",
                     "data": {
                         "value": canonical,  # ✅ 真实的标准化SMILES
@@ -1610,17 +2122,18 @@ def _format_smiles_query_results(
                 if result['matches']:
                     table_md = ""  # 直接显示表格，无标题（参考vast）
                     
-                    # ⭐ 恢复显示全部字段 + Structure列
+                    # ⭐ 显示全部字段 + Structure列 + Similarity列
                     non_canonical_fields = [f for f in fields if f != 'canonical_smiles']
                     
-                    # 找到smiles字段的位置，在其后插入Similarity列（移除Structure列）
+                    # 找到smiles字段的位置，在其后插入Structure和Similarity列
                     if 'smiles' in non_canonical_fields:
                         smiles_idx = non_canonical_fields.index('smiles')
-                        # 列顺序：Row + [id] + smiles + Similarity + [其他所有字段]
+                        # 列顺序：Row + [id] + smiles + Structure + Similarity + [其他所有字段]
                         display_fields = (
                             ['Row'] + 
                             non_canonical_fields[:smiles_idx] +   # smiles前的字段（如id）
                             ['smiles'] +                           # smiles列（原始字符串）
+                            ['Structure'] +                        # 🆕 Structure列
                             ['Similarity'] +                       # 相似度列
                             non_canonical_fields[smiles_idx+1:]    # smiles后的其他字段
                         )
@@ -1661,50 +2174,57 @@ def _format_smiles_query_results(
                                 original_smiles = record_dict.get('smiles', 'N/A')
                                 if original_smiles and original_smiles != 'N/A':
                                     row_values.append(f"`{str(original_smiles)}`")
+                                    
+                                    # 🆕 添加Structure列（内联SMILES组件）
+                                    if db_canonical_smiles and db_canonical_smiles != 'N/A':
+                                        # 使用Medium尺寸适配表格单元格
+                                        smiles_component = f'```data {{\"data_type\": \"smiles\", \"content\": {{\"value\": \"{db_canonical_smiles}\", \"ui_size\": \"Medium\"}}}}```'
+                                        row_values.append(smiles_component)
+                                    else:
+                                        row_values.append('N/A')
+                                    
+                                    # ⭐ 添加相似度列
+                                    row_values.append(f"{sim:.3f}")
                                 else:
                                     row_values.append('N/A')
-                                
-                                # ⭐ 添加相似度列
-                                row_values.append(f"{sim:.3f}")
+                                    row_values.append('N/A')  # Structure列
+                                    row_values.append('N/A')  # Similarity列
                             elif field == 'is_deal':
-                                # 成交状态用图标
                                 value = record_dict.get(field, 0)
                                 row_values.append('✅' if value == 1 else '❌')
-                            elif field == 'quotation_files':
-                                # ⭐ 报价文件字段：单文件显示文件名，多文件显示数量
+                            elif field == 'synthesis_status':
+                                value = record_dict.get(field, 'N/A')
+                                if value == '已完成':
+                                    row_values.append('✅')
+                                elif value == '未合成':
+                                    row_values.append('⏳')
+                                else:
+                                    row_values.append('N/A')
+                            elif field in FILE_FIELDS or field == 'quotation_files':
                                 files_json = record_dict.get(field, '[]')
                                 try:
-                                    import json as json_lib
+                                    import json as json_lib, os, re
                                     files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
                                     if files and len(files) > 0:
-                                        if len(files) == 1:
-                                            # 单文件：显示文件名
-                                            row_values.append(files[0])
-                                        else:
-                                            # 多文件：显示数量 + 下箭头提示
-                                            row_values.append(f"{len(files)}个文件 ↓")
+                                        record_id = record_dict.get('id', '')
+                                        uuid_pat = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
+                                        links = []
+                                        for fname in files:
+                                            fpath = _find_file_in_nfs(fname, record_id)
+                                            dn = os.path.basename(fname)
+                                            m = re.search(uuid_pat, dn)
+                                            if m:
+                                                dn = dn[:m.start()] + m.group(1)
+                                            if fpath:
+                                                links.append(f'```data {{"data_type":"file_link","content":{{"label":"{dn}","link":"{fpath}","view":"outer"}}}}```')
+                                            else:
+                                                links.append(f"❌ {dn}")
+                                        row_values.append("<br>".join(links))
                                     else:
-                                        row_values.append('[]')
-                                except:
-                                    row_values.append('[]')
-                            elif field in FILE_FIELDS:
-                                # 🆕 其他文件字段：QC数据、Final Report、其他附件
-                                files_json = record_dict.get(field, '[]')
-                                try:
-                                    import json as json_lib
-                                    files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                                    if files and len(files) > 0:
-                                        if len(files) == 1:
-                                            # 单文件：显示文件名
-                                            row_values.append(files[0])
-                                        else:
-                                            # 多文件：显示数量 + 下箭头提示
-                                            row_values.append(f"{len(files)}个文件 ↓")
-                                    else:
-                                        row_values.append('[]')
-                                except:
-                                    row_values.append('[]')
-                                    row_values.append(str(files_json) if files_json else '[]')
+                                        row_values.append('N/A')
+                                except Exception as e:
+                                    logger.warning(f"[SMILES_QUERY] 文件字段处理失败 ({field}): {e}")
+                                    row_values.append('N/A')
                             else:
                                 # 其他字段正常显示
                                 value = record_dict.get(field, 'N/A')
@@ -1717,9 +2237,10 @@ def _format_smiles_query_results(
                                     else:
                                         row_values.append(f"{value:.1f}")
                                 else:
-                                    # 文本值，截断过长的内容
                                     value_str = str(value)
-                                    if len(value_str) > 30:
+                                    if field in TIME_DISPLAY_FIELDS and len(value_str) >= 10:
+                                        value_str = value_str[:10]
+                                    elif len(value_str) > 30:
                                         value_str = value_str[:27] + "..."
                                     row_values.append(value_str)
                         
@@ -1731,6 +2252,43 @@ def _format_smiles_query_results(
                         "type": "markdown",
                         "data": {}
                     })
+                    
+                    # 📥 每个分组表格下方紧贴独立下载链接
+                    try:
+                        group_records = [dict(zip(fields, rec)) for rec in result['matches']]
+                        if group_records:
+                            export_result = _export_query_to_excel(group_records, fields, table)
+                            if export_result:
+                                export_path, _ = export_result
+                                components.append({
+                                    "description": "",
+                                    "type": "file_link",
+                                    "data": {
+                                        "label": f"📥 下载Excel ({len(group_records)}条记录)",
+                                        "link": export_path,
+                                        "view": "outer"
+                                    }
+                                })
+                    except Exception as e:
+                        logger.warning(f"[SMILES_QUERY] 分组Excel导出失败: {e}")
+
+                    # 📦 附件打包下载
+                    try:
+                        if group_records:
+                            zip_result = _export_attachments_zip(group_records)
+                            if zip_result:
+                                zip_path, _, file_count = zip_result
+                                components.append({
+                                    "description": "",
+                                    "type": "file_link",
+                                    "data": {
+                                        "label": f"📦 下载附件 ({file_count}个文件)",
+                                        "link": zip_path,
+                                        "view": "outer"
+                                    }
+                                })
+                    except Exception as e:
+                        logger.warning(f"[SMILES_QUERY] 附件zip导出失败: {e}")
                 else:
                     components.append({
                         "description": "*未找到匹配记录*\n\n",
@@ -1746,129 +2304,10 @@ def _format_smiles_query_results(
                         "data": {}
                     })
             
-            # ⭐ 2.5 文件附件区域（在所有分子表格后，统计前）
-            all_matches = []
-            for result in results_by_canonical.values():
-                for record in result['matches']:
-                    all_matches.append(dict(zip(fields, record)))
+            # 附件已在表格内联显示，不再单独列出
             
-            # 检查是否有任何文件字段包含文件
-            has_files = False
-            for record in all_matches:
-                for file_field in FILE_FIELDS:
-                    files_json = record.get(file_field, '[]')
-                    try:
-                        import json as json_lib
-                        files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                        if files and len(files) > 0:
-                            has_files = True
-                            break
-                    except:
-                        pass
-                if has_files:
-                    break
-            
-            if has_files:
-                components.append({
-                    "description": "\n## 📎 相关文件",
-                    "type": "markdown",
-                    "data": {}
-                })
-                
-                # 为每条有文件的记录添加文件链接（按字段分组）
-                for record in all_matches:
-                    record_id = record.get('id', 'Unknown')
-                    
-                    # 检查当前记录是否有任何文件
-                    record_has_files = False
-                    for file_field in FILE_FIELDS:
-                        files_json = record.get(file_field, '[]')
-                        try:
-                            import json as json_lib
-                            files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                            if files and len(files) > 0:
-                                record_has_files = True
-                                break
-                        except:
-                            pass
-                    
-                    if not record_has_files:
-                        continue
-                    
-                    # 记录标题
-                    components.append({
-                        "description": f"### 📋 记录 {record_id}",
-                        "type": "markdown",
-                        "data": {}
-                    })
-                    
-                    # 遍历所有文件字段
-                    for file_field in FILE_FIELDS:
-                        files_json = record.get(file_field, '[]')
-                        try:
-                            import json as json_lib
-                            files = json_lib.loads(files_json) if isinstance(files_json, str) else files_json
-                            if not files or len(files) == 0:
-                                continue
-                            
-                            # 字段标题
-                            field_label = FILE_FIELD_LABELS.get(file_field, file_field)
-                            components.append({
-                                "description": f"**{field_label}**:",
-                                "type": "markdown",
-                                "data": {}
-                            })
-                            
-                            # 为每个文件添加下载链接
-                            for filename in files:
-                                # 使用真实文件路径（而非HTTP URL）
-                                file_path = _find_file_in_nfs(filename, record_id)
-                                if not file_path:
-                                    logger.warning(f"[SMILES_QUERY] 文件未找到: {filename} (record_id={record_id})")
-                                    continue
-                                
-                                # 提取纯文件名（去除UUID）
-                                import os, re
-                                display_name = os.path.basename(filename)
-                                uuid_pattern = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
-                                match = re.search(uuid_pattern, display_name)
-                                if match:
-                                    base = display_name[:match.start()]
-                                    ext = match.group(1)
-                                    display_name = base + ext
-                                
-                                # 根据文件扩展名判断图标
-                                file_ext = display_name.split('.')[-1].lower() if '.' in display_name else ''
-                                icon_map = {
-                                    'pdf': '📄', 'doc': '📝', 'docx': '📝',
-                                    'xls': '📊', 'xlsx': '📊', 'csv': '📊',
-                                    'ppt': '📊', 'pptx': '📊',
-                                    'png': '🖼️', 'jpg': '🖼️', 'jpeg': '🖼️', 'gif': '🖼️',
-                                    'txt': '📃', 'log': '📃'
-                                }
-                                icon = icon_map.get(file_ext, '📎')
-                                
-                                # 统一使用outer模式，点击后下载或在新标签页打开
-                                view_mode = "outer"
-                                
-                                components.append({
-                                    "description": "",
-                                    "type": "file_link",
-                                    "data": {
-                                        "label": f"{icon} {display_name}",
-                                        "link": file_path,  # 使用真实文件路径
-                                        "view": view_mode
-                                    }
-                                })
-                        except Exception as e:
-                            logger.warning(f"[SMILES_QUERY] 处理文件链接失败 ({file_field}): {e}")
-                            continue
-                        except Exception as e:
-                            logger.warning(f"[SMILES_QUERY] 处理文件链接失败: {e}")
-                            continue
-            
-            # 3. 统计信息组件
-            if is_multi and json_data.get("statistics"):
+            # 3. 统计信息组件（单分子/多分子查询均显示）
+            if json_data.get("statistics"):
                 stats = json_data["statistics"]
                 stats_md = "### 📊 查询统计\n\n"
                 stats_md += f"- **总记录数**: {stats['total_records']}  \n"
@@ -1896,6 +2335,8 @@ def _format_smiles_query_results(
             # ⭐ 不再输出JSON（避免大模型看到真实SMILES）
             # XCurve组件已包含所有可视化数据，前端可直接解析
             
+            # 📥 Excel 下载链接已在每个分组表格下方独立生成，此处不再重复
+            
             # 使用XCurve构建多组件响应
             logger.info(f"[SMILES_QUERY] 使用XCurve可视化输出 ({len(components)}个组件)")
             return build_multi_component_response(
@@ -1917,29 +2358,68 @@ def _format_smiles_query_results(
 
 # ==================== 数据库操作工具函数 ====================
 
-def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = False, use_form: bool = False) -> ToolResponse:
+def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = False, use_form: bool = False, generate_full_form: bool = False) -> ToolResponse:
     """插入一条记录到数据库（通用版本）
     
-    [IMPORTANT] 此函数需要两个必填参数：table 和 data，缺一不可！
+    ⚠️⚠️⚠️ 关键规则：此函数有 2 个必填参数 ⚠️⚠️⚠️
+    1. table (必填)
+    2. data (必填) ← 绝对不能省略！即使 use_form=True 也必须传！
+    
+    💡 常见误区：
+    ❌ insert_record(table="quotation_records", use_form=True)  ← 错误！缺少data
+    ✅ insert_record(table="quotation_records", data={"smiles": "CCO"}, use_form=True)  ← 正确！
     
     Args:
-        table (str): 表名（必填），如 "quotation_records"
-        data (dict): 字段-值字典（必填），如 {"smiles": "CCO", "requester": "客户A", "applicant": "张三", ...}
+        table (str): 【必填】表名，如 "quotation_records"
+        
+        data (dict): 【必填】字段-值字典，如 {"smiles": "CCO", "requester": "客户A"}
+                    ⚠️ 即使信息不完整也要传！至少包含用户提供的信息
+                    ⚠️ 即使 use_form=True 也要传！data用于初始化表单
                     支持字段别名，如 {"SMILES": "CCO", "需求方": "客户A"}
-        confirm_duplicate (bool): 是否确认插入重复SMILES（默认False）
-        use_form (bool): 当缺少必填字段时，是否返回表单让用户补全（默认False）
+                    
+        confirm_duplicate (bool): 【可选】是否确认插入重复SMILES（默认False）
+        
+        use_form (bool): 【可选】当缺少必填字段时，是否返回表单让用户补全（默认False）
+                        ⚠️ 注意：use_form=True 时，data参数仍然必填！
+                        data会用于初始化表单，用户只需补全缺失字段
+        
+        generate_full_form (bool): 【可选】重复检测通过后，生成全字段表单（默认False）
+                                  用于表单插入流程：SMILES校验 → 重复检测 → 弹出全字段表单
         
     Returns:
         ToolResponse: 操作结果，包含插入的记录ID和内容
         
-    正确示例：
-        insert_record(table="quotation_records", data={"smiles": "CCO", "requester": "客户A", "applicant": "张三", "quoter": "李四", "quotation_amount": 5000, "is_deal": 0})
-        insert_record(table="quotation_records", data={...}, confirm_duplicate=True)  # 确认插入重复SMILES
-        insert_record(table="quotation_records", data={"smiles": "CCO"}, use_form=True)  # 缺少字段时返回表单
+    ✅ 正确示例：
+        # 示例1: 完整数据插入
+        insert_record(
+            table="quotation_records", 
+            data={"smiles": "CCO", "requester": "客户A", "applicant": "张三", 
+                  "quoter": "李四", "quotation_amount": 5000, "is_deal": 0}
+        )
+        
+        # 示例2: 确认插入重复SMILES
+        insert_record(
+            table="quotation_records", 
+            data={...}, 
+            confirm_duplicate=True
+        )
+        
+        # 示例3: 信息不完整，使用表单补全（最常用）
+        insert_record(
+            table="quotation_records", 
+            data={"smiles": "CCO", "requester": "客户A"},  # ← data必填！
+            use_form=True
+        )
     
-    错误示例（会导致错误）：
-        insert_record(table="quotation_records")  # [ERROR] 缺少data参数
-        insert_record(data={"smiles": "CCO"})  # [ERROR] 缺少table参数
+    ❌ 错误示例（会导致错误）：
+        insert_record(table="quotation_records")  
+        # [ERROR] 缺少data参数
+        
+        insert_record(table="quotation_records", use_form=True)  
+        # [ERROR] 缺少data参数（即使use_form=True，data仍必填！）
+        
+        insert_record(data={"smiles": "CCO"})  
+        # [ERROR] 缺少table参数
         
     特殊说明：
         - 流水号（id）由系统自动生成（YYYYMMDD0001格式），无需用户提供
@@ -1948,6 +2428,15 @@ def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = Fa
         - 数据库存储原始SMILES字符串和标准化SMILES，用于检索和重复检查
     """
     logger.info(f"[INSERT] 开始插入: 表={table}, confirm_duplicate={confirm_duplicate}")
+    
+    # 🆕 P0修复: 处理AgentScope参数序列化Bug
+    if isinstance(confirm_duplicate, str):
+        confirm_duplicate = confirm_duplicate.lower() in ('true', '1', 'yes')
+        logger.warning(f"[INSERT] ⚠️ confirm_duplicate参数被序列化为字符串，已修复: {confirm_duplicate}")
+    
+    if isinstance(use_form, str):
+        use_form = use_form.lower() in ('true', '1', 'yes')
+        logger.warning(f"[INSERT] ⚠️ use_form参数被序列化为字符串，已修复: {use_form}")
     
     # 操作前备份
     backup_file = _backup_for_operation()
@@ -2014,13 +2503,25 @@ def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = Fa
                 resolved_data["canonical_smiles"] = canonical_smiles
                 
             elif isinstance(smiles_value, str):
-                # 直接输入的原始SMILES字符串（需要标准化）
+                if smiles_value.startswith("__INVALID_TOKEN__:"):
+                    token = smiles_value.replace("__INVALID_TOKEN__:", "")
+                    return _error_response(
+                        f"❌ SMILES Token失效\n\n"
+                        f"Token: {token}\n"
+                        f"可能原因：\n"
+                        f"1. Token已从数据库中删除\n"
+                        f"2. 数据库Token表损坏\n"
+                        f"3. 会话过期后Token未持久化\n\n"
+                        f"解决方法：\n"
+                        f"- 如果是新插入的记录，请重新提供原始SMILES字符串\n"
+                        f"- 如果是引用已有记录，请从数据库查询原始SMILES"
+                    )
+                
                 from xcs_genius.core.smiles_utils import canonicalize_smiles
                 canonical, error = canonicalize_smiles(smiles_value)
                 if not canonical:
                     return _error_response(f"SMILES标准化失败: {error}")
                 
-                # 保持原始SMILES，添加canonical_smiles
                 resolved_data["canonical_smiles"] = canonical
             else:
                 return _error_response("SMILES字段必须是字符串或字典类型")
@@ -2052,11 +2553,13 @@ def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = Fa
                 # 构建完整预览（包含所有字段，包括SMILES）
                 # ResultInterceptor会自动过滤SMILES行给LLM
                 preview = "[WARN] 检测到重复SMILES（相同化学结构）！\n\n"
+                preview += f"表: {table}\n"  # ⭐ Phase 10: 增加表名显示
+                preview += "\n"
                 
                 # 待插入数据（完整）
                 preview += "【待插入数据】\n"
-                preview += f"  smiles: {original}\n"
-                preview += f"  canonical_smiles: {canonical}\n"
+                preview += f"  smiles: `{original}`\n"
+                preview += f"  canonical_smiles: `{canonical}`\n"
                 preview += f"  requester: {resolved_data.get('requester', 'N/A')}\n"
                 preview += f"  applicant: {resolved_data.get('applicant', 'N/A')}\n"
                 preview += f"  quoter: {resolved_data.get('quoter', 'N/A')}\n"
@@ -2069,8 +2572,8 @@ def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = Fa
                 for idx, rec in enumerate(existing_records, 1):
                     preview += f"\n记录 {idx}:\n"
                     preview += f"  id: {rec[0]}\n"
-                    preview += f"  smiles: {rec[1]}\n"
-                    preview += f"  canonical_smiles: {rec[2]}\n"
+                    preview += f"  smiles: `{rec[1]}`\n"
+                    preview += f"  canonical_smiles: `{rec[2]}`\n"
                     preview += f"  requester: {rec[3]}\n"
                     preview += f"  applicant: {rec[4]}\n"
                     preview += f"  quotation_amount: {rec[5]}\n"
@@ -2088,78 +2591,86 @@ def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = Fa
                 preview += f"    confirm_duplicate=True\n"
                 preview += f")"
                 
+                from xcs_genius.core import operation_guard
+                operation_guard.register(f"insert_dup:{table}")
                 return _error_response(preview)
+        
+        # 3.7. 全字段表单生成（重复检测通过后触发）
+        if generate_full_form:
+            from xcs_genius.core.form_builder import QuotationFormBuilder
+            from xcs_genius.core.response_builder import build_form_response
+            
+            logger.info(f"[INSERT_FORM] 重复检测通过，生成全字段表单（已有 {len(resolved_data)} 个字段预填充）")
+            
+            form_fields = QuotationFormBuilder.build_full_insert_fields(
+                table=table,
+                provided_data=resolved_data
+            )
+            
+            return build_form_response(
+                fields=form_fields,
+                action_type="chat",
+                action_value=f"插入记录到{table}表",
+                title="新增报价记录",
+                description="请填写以下信息后提交。已知信息已自动填充，必填字段标有 * 号。",
+                prefix_text="📝 请填写完整的报价记录信息"
+            )
         
         # 4. 验证字段（包括SMILES校验）
         is_valid, error_msg = validate_fields(table, resolved_data)
         if not is_valid:
             # 🆕 检查是否为缺失必填字段的情况，且use_form=True
             if use_form and "缺少必填信息" in error_msg:
-                # 生成表单让用户补全
-                from xcs_genius.core.response_builder import build_form_response
+                # 🎯 使用新的表单构建器生成表单
+                from xcs_genius.core.form_builder import QuotationFormBuilder
                 from xcs_genius.schema_registry import TABLE_SCHEMAS
                 
-                logger.info(f"[INSERT_FORM] 缺少必填字段，生成表单")
+                logger.info(f"[INSERT_FORM] 缺少必填字段，使用QuotationFormBuilder生成表单")
                 
                 schema = TABLE_SCHEMAS.get(table, {})
                 fields_meta = schema.get("fields", {})
                 
-                # 提取缺失的字段（从error_msg中解析）
-                # error_msg格式包含缺失字段的描述
-                form_fields = []
-                
-                # 遍历所有必填字段
+                # 收集缺失的必填字段信息
+                missing_fields = {}
                 for field_name, field_info in fields_meta.items():
                     if field_info.get("required") and field_name not in resolved_data:
-                        field_type_db = field_info.get("type", "TEXT")
-                        
-                        # 映射数据库类型到表单类型
-                        if field_type_db == "REAL":
-                            form_type = "Number"
-                        elif field_type_db == "INTEGER":
-                            if field_name == "is_deal":
-                                form_type = "Select"
-                            else:
-                                form_type = "Number"
-                        else:
-                            form_type = "String"
-                        
                         # 获取字段别名作为标签
                         field_aliases = field_info.get("aliases", [])
                         field_label = field_aliases[0] if field_aliases else field_name
                         
-                        field_config = {
-                            "field": field_name,
-                            "type": form_type,
+                        missing_fields[field_name] = {
                             "label": field_label,
                             "required": True,
-                            "placeholder": f"请输入{field_label}",
-                            "hint": field_info.get("description", "")
+                            "type": field_info.get("type", "TEXT"),
+                            "description": field_info.get("description", "")
                         }
-                        
-                        # 特殊字段：is_deal添加选项
-                        if field_name == "is_deal":
-                            field_config["options"] = [
-                                {"label": "未成单", "value": "0"},
-                                {"label": "已成单", "value": "1"}
-                            ]
-                            field_config["placeholder"] = "请选择成单状态"
-                        
-                        form_fields.append(field_config)
                 
-                # 已有数据作为默认值
-                for field in form_fields:
-                    field_name = field["field"]
-                    if field_name in resolved_data:
-                        field["value"] = resolved_data[field_name]
+                # 使用QuotationFormBuilder构建字段
+                form_fields = QuotationFormBuilder.build_insert_fields(
+                    table=table,
+                    provided_data=resolved_data,
+                    missing_fields=missing_fields
+                )
                 
+                # 构建友好的字段列表文本
+                missing_fields_list = []
+                for fname, finfo in missing_fields.items():
+                    missing_fields_list.append(finfo["label"])
+                missing_fields_text = "、".join(missing_fields_list)
+                
+                friendly_description = (
+                    f"还需要以下信息：{missing_fields_text}\n\n"
+                    f"已提供的信息将自动填充，您只需补充缺失的字段即可。"
+                )
+                
+                from xcs_genius.core.response_builder import build_form_response
                 return build_form_response(
                     fields=form_fields,
                     action_type="chat",
                     action_value=f"插入记录到{table}表",
-                    title=f"补全{table}表必填字段",
-                    description=f"检测到缺失必填字段，请填写完整信息。",
-                    prefix_text="⚠️ 插入操作需要更多信息"
+                    title=f"补全 {table} 必填信息",
+                    description=friendly_description,
+                    prefix_text=f"📝 检测到缺少 {len(missing_fields)} 个必填字段"
                 )
             else:
                 # 原有逻辑：返回错误
@@ -2170,6 +2681,19 @@ def insert_record(table: str, data: Dict[str, Any], confirm_duplicate: bool = Fa
         if not is_valid:
             return _error_response(error_msg)
         
+        # 4.6. is_deal 状态矛盾字段清洗
+        # 前端 condition 仅控制可见性，切换选项后已填值仍会提交
+        # 此处根据 is_deal 实际值，移除矛盾字段，让 fill_defaults 填默认值
+        if "is_deal" in resolved_data:
+            if resolved_data["is_deal"] == 1:
+                resolved_data.pop("loss_reason", None)
+            elif resolved_data["is_deal"] == 0:
+                for _f in ("contract_number", "project_name", "project_director",
+                           "project_leader", "project_start_time", "compound_id",
+                           "synthesis_status", "batch_id", "delivery_amount",
+                           "quotation_files", "qc_files", "final_report_files", "other_files"):
+                    resolved_data.pop(_f, None)
+
         # 5. 填充默认值
         complete_data = fill_defaults(table, resolved_data)
         
@@ -2382,12 +2906,15 @@ def query_records(
         
         # ⭐ 修复：验证并规范化 limit 和 offset 参数
         # 处理空字符串、None、负数等异常值
+        MAX_QUERY_LIMIT = 500
         try:
             if limit is None or limit == "" or (isinstance(limit, str) and limit.strip() == ""):
-                limit = 5  # 默认值
+                limit = 5
             limit = int(limit)
             if limit < 0:
                 limit = 5
+            if limit > MAX_QUERY_LIMIT:
+                limit = MAX_QUERY_LIMIT
         except (ValueError, TypeError):
             limit = 5
         
@@ -2410,7 +2937,7 @@ def query_records(
         # ⭐ 统一处理：检测SMILES查询并转换为列表
         smiles_list = None
         smiles_mode = "similarity"  # 统一使用相似度模式
-        threshold = 0.2  # ⭐ 默认阈值0.2
+        threshold = 0.3  # ⭐ 默认阈值0.3
         other_conditions = conditions.copy() if conditions else {}
         
         if conditions:
@@ -2424,20 +2951,29 @@ def query_records(
                     
                     # 提取阈值（如果用户指定）
                     if isinstance(smiles_value, dict):
-                        threshold = smiles_value.get("threshold", 0.2)  # ⭐ 默认阈值0.2
+                        threshold = smiles_value.get("threshold", 0.3)  # ⭐ 默认阈值0.3
                         smiles_value = smiles_value.get("smiles", smiles_value)
                     
                     # 统一转换为列表
                     if isinstance(smiles_value, list):
-                        # 已经是列表
-                        smiles_list = smiles_value
+                        normalized = []
+                        for item in smiles_value:
+                            if isinstance(item, dict):
+                                normalized.append(item.get('original') or item.get('canonical') or str(item))
+                            else:
+                                normalized.append(str(item))
+                        smiles_list = normalized
                     elif isinstance(smiles_value, str):
                         # 单个SMILES，转成列表
                         smiles_list = [smiles_value]
                     elif isinstance(smiles_value, dict):
-                        # Token还原后的格式
+                        # Token还原后的格式 {original: xxx, canonical: xxx}
+                        # 🆕 优先使用original保留用户原始输入
+                        original = smiles_value.get("original")
                         canonical = smiles_value.get("canonical")
-                        if canonical:
+                        if original:
+                            smiles_list = [original]  # 使用原始输入！
+                        elif canonical:
                             smiles_list = [canonical]
                     
                     # 从other_conditions中移除SMILES条件
@@ -2572,7 +3108,10 @@ def query_from_cdxml(
         
         # 方式1：检查绝对路径是否存在
         if os.path.isabs(cdxml_path) and os.path.exists(cdxml_path):
-            resolved_path = cdxml_path
+            real = os.path.realpath(cdxml_path)
+            if ".." in os.path.normpath(cdxml_path):
+                return _error_response("❌ 非法路径：不允许包含路径遍历符号")
+            resolved_path = real
             logger.info(f"[CDXML_QUERY] ✅ 使用绝对路径: {resolved_path}")
         else:
             # 方式2：使用智能查找（处理UUID不匹配和UUID后缀）
@@ -2643,15 +3182,15 @@ def query_from_cdxml(
             merged_conditions = conditions.copy() if conditions else {}
         
         # ⭐ 关键修复：使用 smiles__similarity 格式触发相似度检索
-        # query_records会识别__similarity后缀并使用相似度匹配（阈值0.2）
+        # query_records会识别__similarity后缀并使用相似度匹配（阈值0.3）
         merged_conditions["smiles__similarity"] = {
             "smiles": canonical_smiles_list,
-            "threshold": 0.2  # 默认阈值0.2（与原始逻辑一致）
+            "threshold": 0.3  # 默认阈值0.3（与原始逻辑一致）
         }
         
         logger.info(
             f"[CDXML_QUERY] 转发相似度查询: {len(canonical_smiles_list)}个SMILES, "
-            f"阈值=0.2, limit={limit}, 额外条件={len(merged_conditions)-1}个"
+            f"阈值=0.3, limit={limit}, 额外条件={len(merged_conditions)-1}个"
         )
         
         # 步骤4: 直接转发给query_records（完全复用）
@@ -2719,8 +3258,23 @@ def update_record(
         if not table:
             return _error_response("table 参数不能为空")
         
-        if not updates or not isinstance(updates, dict):
-            return _error_response(f"updates 参数必须是字典类型")
+        if isinstance(updates, str):
+            try:
+                import json as _json_upd
+                updates = _json_upd.loads(updates)
+                logger.warning(f"[UPDATE] updates 从字符串自动解析为 dict: {updates}")
+            except (json.JSONDecodeError, TypeError):
+                pass
+        
+        # 🆕 P0修复: 处理AgentScope参数序列化Bug
+        if isinstance(confirm, str):
+            confirm = confirm.lower() in ('true', '1', 'yes')
+            logger.warning(f"[UPDATE] ⚠️ confirm参数被序列化为字符串，已修复: {confirm}")
+        
+        # updates 类型校验：confirm=False 时必须提供；confirm=True 时允许为空（缓存恢复兜底）
+        if not confirm:
+            if not updates or not isinstance(updates, dict):
+                return _error_response(f"updates 参数必须是字典类型，当前类型: {type(updates).__name__}")
         
         # record_id 和 conditions 必须提供其中一个
         if not record_id and not conditions:
@@ -2729,10 +3283,11 @@ def update_record(
         if record_id and conditions:
             return _error_response("record_id 和 conditions 不能同时提供，请选择其中一个")
         
-        # 🆕 智能缓存恢复：自动补全LLM遗漏的参数
+        # 智能缓存恢复：自动补全LLM遗漏的参数
         if confirm:
             try:
-                from xcs_genius.server import generate_cache_key, session_preview_cache
+                from xcs_genius.server import generate_cache_key
+                session_cache = _get_session_cache()  # ← 使用会话级缓存
                 
                 # 场景1：LLM提供了record_id或conditions（标准流程）
                 if record_id or conditions:
@@ -2745,8 +3300,8 @@ def update_record(
                     )
                     
                     # 从缓存中恢复完整参数
-                    if cache_key in session_preview_cache:
-                        cached_updates = session_preview_cache[cache_key].get('data', {})
+                    if cache_key in session_cache:  # ← 使用会话级缓存
+                        cached_updates = session_cache[cache_key].get('data', {})
                         if cached_updates:
                             logger.info(f"[缓存恢复] ✅ 标准恢复 (key={cache_key})")
                             logger.info(f"[缓存恢复] 原updates: {updates}")
@@ -2763,7 +3318,7 @@ def update_record(
                     
                     # 查找当前表的所有update预览
                     matching_caches = {}
-                    for key, value in session_preview_cache.items():
+                    for key, value in session_cache.items():  # ← 使用会话级缓存
                         # 缓存键格式: ":quotation_records:202602130003:update"
                         if f":{table}:" in key and key.endswith(':update'):
                             matching_caches[key] = value
@@ -2824,6 +3379,14 @@ def update_record(
             except Exception as e:
                 logger.error(f"[缓存恢复] 异常: {e}")
                 return _error_response(f"缓存恢复失败: {str(e)}")
+        
+        # 后置检查：缓存恢复后 updates 仍必须是有效字典
+        if not updates or not isinstance(updates, dict):
+            return _error_response(
+                "❌ 未能恢复更新参数。\n\n"
+                "**可能原因**：预览已过期或缓存被清理。\n"
+                "💡 **解决方法**：请重新发送完整的更新指令。"
+            )
         
         # 验证表是否存在
         schema = get_schema(table)
@@ -2952,7 +3515,7 @@ def update_record(
                     result_text += f"记录 {idx}:\n"
                     result_text += f"  流水号(id): {record_dict.get('id', 'N/A')}\n"
                     # 显示所有字段（包含SMILES）供用户判断
-                    result_text += f"  smiles: {record_dict.get('smiles', 'N/A')}\n"
+                    result_text += f"  smiles: `{record_dict.get('smiles', 'N/A')}`\n"
                     result_text += f"  requester: {record_dict.get('requester', 'N/A')}\n"
                     result_text += f"  applicant: {record_dict.get('applicant', 'N/A')}\n"
                     result_text += f"  quotation_amount: {record_dict.get('quotation_amount', 'N/A')}\n"
@@ -2976,7 +3539,9 @@ def update_record(
             # 🆕 检测重复预览（提升用户体验）
             # 先生成cache_key
             try:
-                from xcs_genius.server import generate_cache_key, session_preview_cache
+                from xcs_genius.server import generate_cache_key
+                session_cache = _get_session_cache()  # ← 使用会话级缓存
+                
                 cache_key = generate_cache_key(
                     context_path="",  # update_record不需要context_path
                     table=table,
@@ -2985,24 +3550,22 @@ def update_record(
                 )
                 
                 # 🔧 智能重复预览检测（保留LLM稳健机制，改进用户体验）
-                if cache_key in session_preview_cache:
-                    cached_data = session_preview_cache[cache_key].get('data', {})
+                if cache_key in session_cache:  # ← 使用会话级缓存
+                    cached_data = session_cache[cache_key].get('data', {})
                     
                     # 比较当前updates和缓存的updates是否相同
                     if cached_data == resolved_updates:
                         logger.info(f"[UPDATE_PREVIEW] ⚠️ 检测到重复预览（相同参数）")
+                        
+                        from xcs_genius.core import operation_guard
+                        operation_guard.register(f"update:{table}")
+                        
                         conn.close()
-                        
-                        # 🆕 改进的响应：明确指示LLM下一步操作
-                        smart_message = (
-                            f"✅ 已确认记录 {current_record_id} 的更新参数正确。\n\n"
-                            f"💡 **下一步操作**：\n"
-                            f"请直接调用 `update_record(table='{table}', record_id='{current_record_id}', "
-                            f"updates={{...}}, confirm=True)` 执行更新。\n\n"
-                            f"⚠️ 注意：必须传递完整的 updates 参数（与预览时相同）。"
+                        return _success_response(
+                            f"⚠️ 更新预览已展示，等待用户确认。\n"
+                            f"记录: {current_record_id}\n"
+                            f"请等待用户回复「确认」后再调用 confirm=True。"
                         )
-                        
-                        return _success_response(smart_message)
             except Exception as e:
                 logger.warning(f"[UPDATE_PREVIEW] 重复检测失败: {e}")
             
@@ -3069,26 +3632,39 @@ def update_record(
             # ⭐ 添加更新预览提示和即将更新的字段
             warning_message = f"⚠️ **更新预览** - 记录 {current_record_id}\n\n"
             warning_message += f"**即将更新的字段**:\n"
+            import json as _json
+            uuid_pattern = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
             for field_name, value in resolved_updates.items():
-                # 🆕 文件字段只显示用户友好的文件名列表
                 if field_name in FILE_FIELDS:
                     if isinstance(value, list):
-                        import os
-                        import re
-                        clean_names = [os.path.basename(f) for f in value]
-                        # 去除UUID后缀
-                        display_names = []
-                        for name in clean_names:
-                            uuid_pattern = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
-                            match = re.search(uuid_pattern, name)
-                            if match:
-                                base = name[:match.start()]
-                                ext = match.group(1)
-                                name = base + ext
-                            display_names.append(name)
-                        
+                        # 读取已有文件，合并预览
+                        existing_files = []
+                        try:
+                            cursor.execute(f"SELECT {field_name} FROM {table} WHERE id = ?", (current_record_id,))
+                            row = cursor.fetchone()
+                            if row and row[0]:
+                                existing_files = _json.loads(row[0]) if isinstance(row[0], str) else (row[0] or [])
+                        except Exception:
+                            existing_files = []
+                        new_clean = []
+                        for f in value:
+                            bn = os.path.basename(f)
+                            m = re.search(uuid_pattern, bn)
+                            new_clean.append(bn[:m.start()] + m.group(1) if m else bn)
+                        existing_names = {os.path.basename(f): f for f in existing_files}
+                        for nc in new_clean:
+                            existing_names[nc] = nc
+                        merged_display = list(existing_names.keys())
+                        added = [n for n in new_clean if n not in [os.path.basename(f) for f in existing_files]]
+                        replaced = [n for n in new_clean if n in [os.path.basename(f) for f in existing_files]]
                         field_label = FILE_FIELD_LABELS.get(field_name, field_name)
-                        warning_message += f"- `{field_label}`: {len(display_names)}个文件 ({', '.join(display_names)})\n"
+                        hint_parts = []
+                        if added:
+                            hint_parts.append(f"新增: {', '.join(added)}")
+                        if replaced:
+                            hint_parts.append(f"覆盖: {', '.join(replaced)}")
+                        hint = "（" + "；".join(hint_parts) + "）" if hint_parts else ""
+                        warning_message += f"- `{field_label}`: 合并后{len(merged_display)}个文件 {hint}\n"
                     else:
                         warning_message += f"- `{field_name}`: {value}\n"
                 else:
@@ -3096,8 +3672,9 @@ def update_record(
             warning_message += f"\n"
             
             # ⭐ 用户友好的确认提示（不显示技术调用语句）
-            warning_message += f"❌ **此操作将修改数据，不可撤销！**\n\n"
-            warning_message += f"💡 如需执行更新，请回复：**「确认」** 或 **「执行」**\n\n"
+            warning_message += f"⚠️ **请谨慎操作！** 支持撤销恢复。\n\n"
+            warning_message += f"💡 如需执行更新，请回复：**确认**\n\n"
+            warning_message += f"🔔 **待确认操作**: 更新记录 {current_record_id}\n\n"
             
             # 将警告信息添加到表格前
             result_text = warning_message + result_text
@@ -3113,7 +3690,9 @@ def update_record(
             
             # 🆕 保存预览参数到缓存（用于重复检测和confirm恢复）
             try:
-                from xcs_genius.server import session_preview_cache, CACHE_TTL
+                from xcs_genius.server import CACHE_TTL
+                session_cache = _get_session_cache()  # ← 使用会话级缓存
+                
                 # datetime 已在文件顶部全局导入，不需要重复导入
                 cache_key = generate_cache_key(
                     context_path="",
@@ -3121,11 +3700,14 @@ def update_record(
                     identifier=current_record_id,
                     operation="update"
                 )
-                session_preview_cache[cache_key] = {
+                session_cache[cache_key] = {  # ← 保存到会话级缓存
                     'data': resolved_updates,
                     'timestamp': datetime.now().timestamp()
                 }
-                logger.info(f"[UPDATE_PREVIEW] ✅ 预览参数已保存到缓存: {cache_key}")
+                logger.info(f"[UPDATE_PREVIEW] ✅ 预览参数已保存到会话缓存: {cache_key}")
+                
+                from xcs_genius.core import operation_guard
+                operation_guard.register(f"update:{table}")
             except Exception as e:
                 logger.warning(f"[UPDATE_PREVIEW] 缓存保存失败: {e}")
             
@@ -3148,9 +3730,27 @@ def update_record(
             if field_info.get("auto_increment"):
                 continue
             
-            # ⭐ 特殊处理：所有文件字段需要转换为JSON字符串
+            # ⭐ 特殊处理：文件字段追加合并（同名覆盖）
             if field_name in FILE_FIELDS:
-                value = _normalize_files_field(value)
+                import json as _json
+                existing_files = []
+                try:
+                    cursor.execute(f"SELECT {field_name} FROM {table} WHERE id = ?", (current_record_id,))
+                    row = cursor.fetchone()
+                    if row and row[0]:
+                        existing_files = _json.loads(row[0]) if isinstance(row[0], str) else (row[0] or [])
+                except Exception:
+                    existing_files = []
+                new_normalized = _normalize_files_field(value)
+                try:
+                    new_files = _json.loads(new_normalized) if isinstance(new_normalized, str) else []
+                except Exception:
+                    new_files = []
+                existing_names = {os.path.basename(f): f for f in existing_files}
+                for nf in new_files:
+                    existing_names[os.path.basename(nf)] = nf
+                value = _json.dumps(list(existing_names.values()), ensure_ascii=False)
+                logger.info(f"[UPDATE] 文件字段合并: {field_name} = {value}")
             
             update_parts.append(f"{field_name} = ?")
             update_params.append(value)
@@ -3241,10 +3841,7 @@ def update_record(
             # 🆕 文件字段只显示文件数量和用户友好的文件名列表
             if field_name in FILE_FIELDS:
                 if isinstance(value, list):
-                    import os
                     clean_names = [os.path.basename(f) for f in value]
-                    # 去除UUID后缀
-                    import re
                     display_names = []
                     for name in clean_names:
                         # 去除UUID后缀
@@ -3263,6 +3860,7 @@ def update_record(
             else:
                 success_message += f"- `{field_name}`: {value}\n"
         success_message += f"\n"
+        success_message += "🏁 **操作已完成** - 更新流程已结束\n\n"  # ⭐ Phase 12: 新增
         
         # 将成功信息添加到表格前
         result_text = success_message + result_text
@@ -3318,10 +3916,17 @@ def delete_records(
         delete_records(table="quotation_records", conditions={"smiles": "CCO"}, confirm=False)  # SMILES精确匹配预览
     """
     try:
+        # 🆕 P0修复: 处理AgentScope参数序列化Bug
+        # AgentScope可能将 confirm=False 序列化为字符串 "fals" 或 "false"
+        if isinstance(confirm, str):
+            confirm = confirm.lower() in ('true', '1', 'yes')
+            logger.warning(f"[DELETE] ⚠️ confirm参数被序列化为字符串，已修复: {confirm}")
+        
         # 🆕 智能缓存恢复：自动补全LLM遗漏的参数（与update_record一致）
         if confirm:
             try:
-                from xcs_genius.server import generate_cache_key, session_preview_cache
+                from xcs_genius.server import generate_cache_key
+                session_cache = _get_session_cache()  # ← 使用会话级缓存
                 
                 # 场景1：LLM提供了conditions（标准流程）
                 if conditions:
@@ -3333,8 +3938,8 @@ def delete_records(
                     )
                     
                     # 从缓存中恢复完整参数
-                    if cache_key in session_preview_cache:
-                        cached_conditions = session_preview_cache[cache_key].get('data', {})
+                    if cache_key in session_cache:  # ← 使用会话级缓存
+                        cached_conditions = session_cache[cache_key].get('data', {})
                         if cached_conditions:
                             logger.info(f"[缓存恢复] ✅ 标准恢复 (key={cache_key})")
                             conditions = cached_conditions
@@ -3349,7 +3954,7 @@ def delete_records(
                     
                     # 查找当前表的所有delete预览
                     matching_caches = {}
-                    for key, value in session_preview_cache.items():
+                    for key, value in session_cache.items():  # ← 使用会话级缓存
                         # 缓存键格式: ":quotation_records:{conditions}:delete"
                         if f":{table}:" in key and key.endswith(':delete'):
                             matching_caches[key] = value
@@ -3382,13 +3987,61 @@ def delete_records(
                         )
                     
                     else:
-                        # 多个预览，无法自动选择
-                        logger.warning(f"[智能恢复] ⚠️ 检测到{len(matching_caches)}个待确认的删除预览，无法自动选择")
-                        return _error_response(
-                            f"❌ 检测到 **{len(matching_caches)}** 个待确认的删除预览，无法自动选择。\n\n"
-                            f"💡 **请明确指定要删除的记录**：\n"
-                            f"重新发送完整的删除指令"
-                        )
+                        # ⭐ 优化: 多个预览时,批量删除所有预览的记录
+                        logger.info(f"[智能恢复] 检测到{len(matching_caches)}个待确认的删除预览，将批量删除")
+                        
+                        backup_file = _backup_for_operation()
+                        
+                        # 批量删除所有已预览的记录
+                        deleted_count = 0
+                        failed_deletes = []
+                        
+                        for cache_key, cached_data in matching_caches.items():
+                            try:
+                                conditions_to_delete = cached_data.get('data', {})
+                                
+                                # 构建WHERE子句
+                                where_clause, params, smiles_condition = _build_where_clause(conditions_to_delete, table)
+                                
+                                # 执行删除
+                                cursor.execute(f"DELETE FROM {table}{where_clause}", params)
+                                affected = cursor.rowcount
+                                deleted_count += affected
+                                
+                                logger.info(f"[批量删除] ✅ 已删除 {affected} 条记录 (conditions={conditions_to_delete})")
+                                
+                                # 删除会话级缓存
+                                del session_cache[cache_key]  # ← 使用会话级缓存
+                                
+                            except Exception as e:
+                                logger.error(f"[批量删除] ❌ 删除失败: {e}")
+                                failed_deletes.append(str(conditions_to_delete))
+                        
+                        conn.commit()
+                        conn.close()
+                        
+                        # 保存撤销信息
+                        _save_last_operation({
+                            "type": "DELETE",
+                            "table": table,
+                            "timestamp": _get_current_timestamp(),
+                            "deleted_count": deleted_count,
+                            "backup_file": backup_file if backup_file else "last_operation_backup.db"
+                        })
+                        
+                        if failed_deletes:
+                            return _success_response(
+                                f"✅ 批量删除完成\n\n"
+                                f"- 成功删除: {deleted_count} 条记录\n"
+                                f"- 失败: {len(failed_deletes)} 个条件\n\n"
+                                f"**失败的条件**: {', '.join(failed_deletes)}"
+                            )
+                        else:
+                            return _success_response(
+                                f"✅ 批量删除成功\n\n"
+                                f"已删除 {deleted_count} 条记录\n\n"
+                                f"💡 如需恢复，请立即执行：「撤销上次操作」"
+                            )
                         
             except Exception as e:
                 logger.error(f"[缓存恢复] 异常: {e}")
@@ -3398,8 +4051,15 @@ def delete_records(
         if not table:
             return _error_response("table 参数不能为空。正确调用方式: delete_records(table=\"quotation_records\", conditions={\"id\": 5}, confirm=False)")
         
+        if isinstance(conditions, str):
+            try:
+                import json as _json_cond
+                conditions = _json_cond.loads(conditions)
+                logger.warning(f"[DELETE] conditions 从字符串自动解析为 dict: {conditions}")
+            except (json.JSONDecodeError, TypeError):
+                pass
         if not conditions or not isinstance(conditions, dict):
-            return _error_response(f"conditions 参数必须是字典类型。正确调用方式: delete_records(table=\"{table}\", conditions={{\"id\": 5}}, confirm=False)")
+            return _error_response(f"conditions 参数必须是字典类型（当前: {type(conditions).__name__}）。正确调用方式: delete_records(table=\"{table}\", conditions={{\"id\": 5}}, confirm=False)")
         
         # 验证表是否存在
         schema = get_schema(table)
@@ -3519,8 +4179,9 @@ def delete_records(
             
             # 添加删除警告信息
             warning_text = f"\n\n⚠️ **删除预览** - 找到 {len(records_dict)} 条待删除记录\n\n"
-            warning_text += "⚠️ **删除操作不可撤销！**\n\n"
-            warning_text += f"确认删除请回复：**确认删除**"
+            warning_text += "⚠️ **请谨慎操作！** 支持撤销恢复。\n\n"
+            warning_text += "💡 如需执行删除，请回复：**确认**\n\n"
+            warning_text += "🔔 **待确认操作**: 删除上述记录"
             
             # ⭐ 提取 ToolResponse 对象中的文本内容，过滤查询相关信息
             # ToolResponse 对象结构: ToolResponse(content=[TextBlock(...), ...])
@@ -3594,20 +4255,24 @@ def delete_records(
                             result_text += f"  {key}: {record[key]}\n"
                     result_text += "\n"
             
-            # 添加删除警告信息（放在最前面）
-            warning_text = f"⚠️ **删除预览** - 找到 {len(records_dict)} 条待删除记录\n\n"
-            warning_text += "⚠️ **删除操作不可撤销！**\n\n"
+            # ⭐ Phase 11: 添加删除警告信息（增加待确认操作标识）
+            warning_text = f"⚠️ **删除预览**\n\n"
+            warning_text += f"🔔 **待确认操作**: 删除记录\n"  # ✅ Phase 11: 新增明确的待确认标记
+            warning_text += f"表: {table}\n"
+            warning_text += f"删除条件: {conditions}\n"
+            warning_text += f"匹配记录数: {len(records_dict)} 条\n\n"
+            warning_text += "⚠️ **请谨慎操作！** 支持撤销恢复。\n\n"
             
             # 将警告信息添加到表格前
             result_text = warning_text + result_text
             
             # 在末尾添加确认指令
-            result_text += f"\n\n确认删除请回复：**确认删除**"
+            result_text += f"\n\n💡 如需执行删除，请回复：**确认**"
             
             # 🆕 保存预览参数到缓存（用于confirm恢复）
             try:
-                from xcs_genius.server import generate_cache_key, session_preview_cache
-                from datetime import datetime
+                from xcs_genius.server import generate_cache_key
+                session_cache = _get_session_cache()  # ← 使用会话级缓存
                 
                 cache_key = generate_cache_key(
                     context_path="",
@@ -3615,11 +4280,14 @@ def delete_records(
                     identifier=str(conditions),
                     operation="delete"
                 )
-                session_preview_cache[cache_key] = {
+                session_cache[cache_key] = {  # ← 保存到会话级缓存
                     'data': conditions,
                     'timestamp': datetime.now().timestamp()
                 }
-                logger.info(f"[DELETE_PREVIEW] ✅ 预览参数已保存到缓存: {cache_key}")
+                logger.info(f"[DELETE_PREVIEW] ✅ 预览参数已保存到会话缓存: {cache_key}")
+                
+                from xcs_genius.core import operation_guard
+                operation_guard.register(f"delete:{table}")
             except Exception as e:
                 logger.warning(f"[DELETE_PREVIEW] 缓存保存失败: {e}")
             
@@ -3645,9 +4313,16 @@ def delete_records(
             conn.commit()
             conn.close()
             
-            result_text = f"✅ 成功删除 {len(deleted_ids)} 条记录\n"
-            result_text += f"表: {table}\n"
-            result_text += f"已删除的ID: {', '.join(map(str, deleted_ids))}"
+            # ⭐ Phase 12: 使用统一的成功消息格式（增加操作完成标记）
+            success_message = f"✅ **删除成功** - 已删除 {len(deleted_ids)} 条记录\n\n"
+            success_message += f"**删除详情**:\n"
+            success_message += f"- 表名: `{table}`\n"
+            success_message += f"- 删除的ID: {', '.join(map(str, deleted_ids))}\n"
+            success_message += f"- 删除时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            success_message += "**备注**: 如需恢复，可使用撤销操作\n\n"
+            success_message += "🏁 **操作已完成** - 删除流程已结束"  # ⭐ Phase 12: 新增
+            
+            result_text = success_message
             
             # 记录操作信息（用于撤销）
             _save_last_operation({
@@ -3693,6 +4368,11 @@ def delete_all_records(table: str, confirm: bool = False) -> ToolResponse:
         - 备份会自动创建，可以回滚
     """
     try:
+        # 🆕 P0修复: 处理AgentScope参数序列化Bug
+        if isinstance(confirm, str):
+            confirm = confirm.lower() in ('true', '1', 'yes')
+            logger.warning(f"[DELETE_ALL] ⚠️ confirm参数被序列化为字符串，已修复: {confirm}")
+        
         # 参数验证
         if not table:
             return _error_response("table 参数不能为空")
@@ -3742,9 +4422,13 @@ def delete_all_records(table: str, confirm: bool = False) -> ToolResponse:
             if total_count > 5:
                 result_text += f"... 还有 {total_count - 5} 条记录\n\n"
             
-            result_text += "🔴 警告：此操作将删除所有记录！\n"
-            result_text += "✅ 支持撤销：删除后可使用 undo_last_operation 恢复\n\n"
-            result_text += f"确认删除请调用: delete_all_records(table=\"{table}\", confirm=True)"
+            result_text += "🔴 **警告：此操作将删除所有记录！**\n"
+            result_text += "✅ 支持撤销：删除后可通过撤销操作恢复\n\n"
+            result_text += "💡 如需执行，请回复：**确认**\n\n"
+            result_text += f"🔔 **待确认操作**: 清空表 {table}"
+            
+            from xcs_genius.core import operation_guard
+            operation_guard.register(f"delete_all:{table}")
             
             conn.close()
             return _success_response(result_text)
@@ -3762,12 +4446,21 @@ def delete_all_records(table: str, confirm: bool = False) -> ToolResponse:
             conn.commit()
             conn.close()
             
-            result_text = f"✅ 成功删除所有记录\n"
-            result_text += f"表: {table}\n"
-            result_text += f"删除记录数: {total_count} 条\n"
-            result_text += f"已删除的ID: {', '.join(map(str, deleted_ids[:10]))}"
+            # ⭐ Phase 12: 使用统一的成功消息格式（增加操作完成标记）
+            success_message = f"✅ **删除成功** - 已删除所有记录\n\n"
+            success_message += f"**删除详情**:\n"
+            success_message += f"- 表名: `{table}`\n"
+            success_message += f"- 删除记录数: {total_count} 条\n"
+            success_message += f"- 删除的ID: {', '.join(map(str, deleted_ids[:10]))}"
             if len(deleted_ids) > 10:
-                result_text += f" ... 等共{len(deleted_ids)}条"
+                success_message += f" ... 等共{len(deleted_ids)}条\n"
+            else:
+                success_message += "\n"
+            success_message += f"- 删除时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            success_message += "**备注**: 如需恢复，可使用撤销操作\n\n"
+            success_message += "🏁 **操作已完成** - 删除流程已结束"  # ⭐ Phase 12: 新增
+            
+            result_text = success_message
             
             # 记录操作信息（用于撤销）
             _save_last_operation({
@@ -3827,11 +4520,12 @@ def _normalize_files_field(files: Any) -> str:
         return filename
     
     if isinstance(files, list):
-        # 提取所有文件的纯文件名
         clean_files = []
         for file_path in files:
+            if isinstance(file_path, dict):
+                file_path = file_path.get("link", file_path.get("label", ""))
             clean_name = extract_clean_filename(str(file_path))
-            if clean_name:  # 过滤掉None（纯UUID文件名）
+            if clean_name:
                 clean_files.append(clean_name)
         return json.dumps(clean_files, ensure_ascii=False)
     elif isinstance(files, str):
@@ -3868,6 +4562,123 @@ def _normalize_files_field(files: Any) -> str:
         return "[]"
 
 
+def _convert_is_deal_value(value: Any) -> Any:
+    """智能转换is_deal字段
+    
+    支持格式：
+    - 数字：0/1
+    - 布尔值：True/False
+    - 中文：是/否
+    - 英文：yes/no/true/false
+    
+    Args:
+        value: 任意类型的值
+        
+    Returns:
+        int: 0 或 1，或 None
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    
+    # 处理数字和布尔值
+    if isinstance(value, (int, bool)):
+        return int(bool(value))
+    
+    # 处理字符串
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ['是', 'yes', 'true', '1']:
+            return 1
+        if text in ['否', 'no', 'false', '0']:
+            return 0
+    
+    # 降级到通用转换
+    return _convert_to_sqlite_type(value)
+
+
+def _convert_date_value(value: Any) -> str:
+    """标准化日期字段为YYYY-MM-DD格式
+    
+    支持格式：
+    - pandas.Timestamp / datetime对象
+    - ISO格式：2024-02-24
+    - 中文格式：2024年2月24日
+    - 斜杠格式：2024/2/24 或 2024.2.24
+    
+    Args:
+        value: 任意类型的值
+        
+    Returns:
+        str: YYYY-MM-DD格式字符串，或 None
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    
+    # 已是标准格式（快速路径）
+    if isinstance(value, str):
+        import re
+        if re.match(r'^\d{4}-\d{2}-\d{2}$', value.strip()):
+            return value.strip()
+    
+    # 处理 datetime/Timestamp 对象
+    if hasattr(value, 'strftime'):
+        try:
+            return value.strftime('%Y-%m-%d')
+        except:
+            pass
+    
+    # 尝试解析字符串日期
+    if isinstance(value, str):
+        import re
+        text = value.strip()
+        
+        # 中文格式：2024年2月24日 -> 2024-02-24
+        if match := re.match(r'(\d{4})年(\d{1,2})月(\d{1,2})日', text):
+            return f"{match.group(1)}-{match.group(2):0>2}-{match.group(3):0>2}"
+        
+        # 斜杠/点号格式：2024/2/24 或 2024.2.24 -> 2024-02-24
+        if match := re.match(r'(\d{4})[/.](\d{1,2})[/.](\d{1,2})', text):
+            return f"{match.group(1)}-{match.group(2):0>2}-{match.group(3):0>2}"
+    
+    # 降级到通用转换
+    return _convert_to_sqlite_type(value)
+
+
+def _convert_amount_value(value: Any) -> float:
+    """清理金额字段（去除货币符号和千位分隔符）
+    
+    支持格式：
+    - 纯数字：1234.56
+    - 带货币符号：¥1,234.56、$1,000、€500
+    - 千位分隔符：1,234,567.89
+    
+    Args:
+        value: 任意类型的值
+        
+    Returns:
+        float: 清理后的数字，或 None
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    
+    # 已是数字（快速路径）
+    if isinstance(value, (int, float)):
+        return float(value)
+    
+    # 处理字符串
+    if isinstance(value, str):
+        import re
+        # 去除货币符号(¥$€)、千位分隔符(,)、空格
+        cleaned = re.sub(r'[¥$€,\s]', '', value.strip())
+        try:
+            return float(cleaned)
+        except ValueError:
+            pass
+    
+    # 降级到通用转换
+    return _convert_to_sqlite_type(value)
+
+
 def _convert_to_sqlite_type(value: Any) -> Any:
     """将pandas/numpy类型转换为SQLite支持的基本Python类型
     
@@ -3886,14 +4697,12 @@ def _convert_to_sqlite_type(value: Any) -> Any:
         import json
         return json.dumps(value, ensure_ascii=False)
     
-    # 处理pandas Timestamp和datetime对象
+    # 处理pandas Timestamp和datetime对象（精确到日）
     if hasattr(value, 'strftime'):
-        # pandas Timestamp或datetime对象
         try:
-            return value.strftime('%Y-%m-%d %H:%M:%S')
+            return value.strftime('%Y-%m-%d')
         except (AttributeError, ValueError):
-            # 如果strftime失败，转换为字符串
-            return str(value)
+            return str(value)[:10]
     
     # 尝试导入numpy（可能未安装）
     try:
@@ -4032,25 +4841,25 @@ def _prescan_excel_for_duplicates(df, table: str) -> dict:
                 'count': len(rows)
             })
     
-    # 第三步：检测与数据库重复
+    # 第三步：检测与数据库重复（查询完整记录用于XCurve可视化）
+    db_dup_cache = {}
     for idx, canonical in row_canonical_map.items():
-        cursor.execute(
-            f"SELECT id, requester, applicant, quotation_amount, is_deal FROM {table} "
-            "WHERE canonical_smiles = ?",
-            (canonical,)
-        )
-        existing = cursor.fetchone()
-        
-        if existing:
+        if canonical in db_dup_cache:
+            existing_rows = db_dup_cache[canonical]
+        else:
+            cursor.execute(f"SELECT * FROM {table} WHERE canonical_smiles = ?", (canonical,))
+            cols = [d[0] for d in cursor.description]
+            existing_rows = [dict(zip(cols, r)) for r in cursor.fetchall()]
+            db_dup_cache[canonical] = existing_rows
+
+        if existing_rows:
+            smiles_col = 'SMILES' if 'SMILES' in df.columns else 'smiles'
+            raw_smi = str(df.iloc[idx].get(smiles_col, 'N/A')).strip()
             result['duplicate_with_db'].append({
                 'row': idx + 2,
-                'smiles': str(df.iloc[idx]['SMILES'] if 'SMILES' in df.columns else df.iloc[idx].get('smiles', 'N/A')).strip(),
+                'smiles': raw_smi,
                 'canonical_smiles': canonical,
-                'existing_id': existing[0],
-                'existing_requester': existing[1] if existing[1] else 'N/A',
-                'existing_applicant': existing[2] if existing[2] else 'N/A',
-                'existing_amount': existing[3] if existing[3] else 'N/A',
-                'existing_deal': existing[4] if existing[4] else 'N/A'
+                'existing_records': existing_rows,
             })
         else:
             result['valid_rows'].append(idx)
@@ -4066,90 +4875,233 @@ def _prescan_excel_for_duplicates(df, table: str) -> dict:
     return result
 
 
-def _show_duplicate_preview(validation_result: dict, file_path: str, table: str) -> ToolResponse:
-    """显示重复检测预览
-    
-    Args:
-        validation_result: 验证结果
-        file_path: Excel文件路径
-        table: 表名
-        
-    Returns:
-        ToolResponse: 预览信息
-    """
-    msg = f"📊 Excel数据预扫描结果\n\n"
-    msg += f"文件: {file_path}\n"
-    msg += f"表: {table}\n"
-    msg += f"总行数: {validation_result['total_rows']} 行\n\n"
-    
-    # 统计检测结果
+def _show_duplicate_preview(validation_result: dict, file_path: str, table: str, prescan_token: str = None) -> ToolResponse:
+    """显示重复检测预览（使用XCurve可视化，与表单插入重复检测一致）"""
+    import json as _json
+    import os
+    import re
+
+    try:
+        from xcurve_protocol import build_multi_component_response, OutputMode
+        use_xcurve = True
+    except ImportError:
+        use_xcurve = False
+
     invalid_count = len(validation_result['invalid_rows'])
     excel_dup_count = len(validation_result.get('duplicate_within_excel', []))
     db_dup_count = len(validation_result.get('duplicate_with_db', []))
-    
-    msg += "检测结果：\n"
+
+    if not use_xcurve:
+        return _show_duplicate_preview_fallback(
+            validation_result, file_path, table, prescan_token,
+            invalid_count, excel_dup_count, db_dup_count,
+        )
+
+    components = []
+
+    # ── 1. 标题 + 统计 ──
+    import os as _os
+    title_md = f"## 📊 Excel数据预扫描结果\n\n"
+    title_md += f"**文件**: {_os.path.basename(file_path)}  \n"
+    title_md += f"**表**: {table}  \n"
+    title_md += f"**总行数**: {validation_result['total_rows']} 行  \n\n"
+    title_md += "**检测结果**：\n"
     if invalid_count > 0:
-        msg += f"  ❌ 无效记录: {invalid_count} 条\n"
+        title_md += f"- ❌ 无效记录: {invalid_count} 条\n"
     if excel_dup_count > 0:
-        msg += f"  ⚠️  Excel内部重复: {excel_dup_count} 个SMILES\n"
+        title_md += f"- ⚠️ Excel内部重复: {excel_dup_count} 个SMILES\n"
     if db_dup_count > 0:
-        msg += f"  ⚠️  与数据库重复: {db_dup_count} 行\n"
-    
-    # 如果没有任何问题
+        title_md += f"- ⚠️ 与数据库重复: {db_dup_count} 行\n"
     if invalid_count == 0 and excel_dup_count == 0 and db_dup_count == 0:
-        msg += f"  ✅ 全部有效，无重复\n"
-    
-    msg += "\n"
-    
-    # 显示无效行详情
+        title_md += "- ✅ 全部有效，无重复\n"
+    components.append({"description": title_md, "type": "markdown", "data": {}})
+
+    # ── 2. 无效行 ──
     if validation_result['invalid_rows']:
-        msg += "❌ 无效记录：\n\n"
-        for invalid in validation_result['invalid_rows'][:5]:  # 最多显示5条
-            msg += f"第{invalid['row']}行: {invalid['error']}\n"
+        inv_md = "### ❌ 无效记录\n\n"
+        for inv in validation_result['invalid_rows'][:5]:
+            inv_md += f"- 第{inv['row']}行: {inv['error']}\n"
         if len(validation_result['invalid_rows']) > 5:
-            msg += f"... 还有 {len(validation_result['invalid_rows']) - 5} 条无效记录\n"
-        msg += "\n"
-    
-    # 显示Excel内部重复详情
+            inv_md += f"\n... 还有 {len(validation_result['invalid_rows']) - 5} 条无效记录\n"
+        components.append({"description": inv_md, "type": "markdown", "data": {}})
+
+    # ── 3. Excel内部重复 ──
     if validation_result.get('duplicate_within_excel'):
-        msg += "⚠️ 检测到Excel内部重复SMILES：\n\n"
+        edup_md = "### ⚠️ Excel内部重复SMILES\n\n"
         for dup in validation_result['duplicate_within_excel']:
             rows_str = "、".join([f"第{r}行" for r in dup['rows']])
-            msg += f"SMILES: {dup['canonical_smiles']}\n"
-            msg += f"出现在: {rows_str} (共{dup['count']}次)\n\n"
-        
-        msg += "💡 这是同一分子的不同报价记录吗？\n"
-        msg += f"  → 是，允许导入: insert_from_excel(table=\"{table}\", file_path=\"{file_path}\", handle_duplicates=\"allow\")\n"
-        msg += f"  → 否，仅保留第一次出现: insert_from_excel(table=\"{table}\", file_path=\"{file_path}\", handle_duplicates=\"skip\")\n\n"
-    
-    # 显示与数据库重复详情
-    if validation_result.get('duplicate_with_db'):
-        msg += "⚠️ 检测到与已有报价记录重复：\n\n"
-        for dup in validation_result['duplicate_with_db'][:5]:  # 最多显示5条
-            msg += f"第{dup['row']}行:\n"
-            msg += f"  smiles: {dup['smiles']}\n"
-            msg += f"  canonical_smiles: {dup['canonical_smiles']}\n"
-            msg += f"  与已有报价记录重复:\n"
-            msg += f"    流水号: {dup['existing_id']}\n"
-            msg += f"    需求方: {dup['existing_requester']}\n"
-            msg += f"    申请人: {dup['existing_applicant']}\n"
-            msg += f"    报价金额: {dup['existing_amount']}\n"
-            msg += f"    是否成单: {dup['existing_deal']}\n\n"
-        
-        if len(validation_result.get('duplicate_with_db', [])) > 5:
-            msg += f"... 还有 {len(validation_result['duplicate_with_db']) - 5} 条与数据库重复\n\n"
-        
-        msg += "❓ 如何处理与数据库重复的记录？\n\n"
-        msg += "选项1: 跳过重复行（推荐）\n"
-        msg += f"  → insert_from_excel(table=\"{table}\", file_path=\"{file_path}\", handle_duplicates=\"skip\")\n\n"
-        msg += "选项2: 允许插入重复行（同一分子的不同报价）\n"
-        msg += f"  → insert_from_excel(table=\"{table}\", file_path=\"{file_path}\", handle_duplicates=\"allow\")\n"
-    
+            edup_md += f"- SMILES: `{dup['canonical_smiles']}` → 出现在: {rows_str} (共{dup['count']}次)\n"
+        components.append({"description": edup_md, "type": "markdown", "data": {}})
+
+    # ── 4. 与数据库重复（XCurve表格，按SMILES分组） ──
+    db_dups = validation_result.get('duplicate_with_db', [])
+    if db_dups:
+        groups = {}
+        for dup in db_dups:
+            cs = dup['canonical_smiles']
+            if cs not in groups:
+                groups[cs] = {
+                    'smiles': dup['smiles'],
+                    'canonical': cs,
+                    'excel_rows': [],
+                    'records': dup.get('existing_records', []),
+                }
+            groups[cs]['excel_rows'].append(dup['row'])
+
+        for gidx, (cs, grp) in enumerate(groups.items(), 1):
+            rows_str = "、".join([f"第{r}行" for r in grp['excel_rows']])
+            records = grp['records']
+            smi = grp['smiles']
+
+            grp_md = f"### 🧪 重复分子 {gidx}: `{smi}`\n\n"
+            if smi != cs:
+                grp_md += f"标准化: `{cs}`  \n"
+            grp_md += f"Excel行: {rows_str}  \n"
+            grp_md += f"已存在 **{len(records)}** 条记录  \n\n"
+
+            if records:
+                all_fields = list(records[0].keys())
+                non_canonical = [f for f in all_fields if f != 'canonical_smiles']
+
+                if 'smiles' in non_canonical:
+                    si = non_canonical.index('smiles')
+                    display_fields = ['Row'] + non_canonical[:si + 1] + ['Structure'] + non_canonical[si + 1:]
+                else:
+                    display_fields = ['Row'] + non_canonical
+
+                grp_md += "| " + " | ".join(display_fields) + " |\n"
+                grp_md += "|" + "|".join(["---"] * len(display_fields)) + "|\n"
+
+                for ridx, rec in enumerate(records):
+                    vals = [str(ridx + 1)]
+                    for field in non_canonical:
+                        if field == 'smiles':
+                            rsmi = rec.get('smiles', 'N/A')
+                            if rsmi and rsmi != 'N/A':
+                                vals.append(f"`{rsmi}`")
+                                rcs = rec.get('canonical_smiles', rsmi)
+                                vals.append(
+                                    f'```data {{"data_type": "smiles", "content": {{"value": "{rcs}", "ui_size": "Medium"}}}}```'
+                                    if rcs and rcs != 'N/A' else 'N/A'
+                                )
+                            else:
+                                vals.extend(['N/A', 'N/A'])
+                        elif field == 'is_deal':
+                            vals.append('✅' if rec.get(field) == 1 else '❌')
+                        elif field == 'synthesis_status':
+                            _sv = rec.get(field, 'N/A')
+                            vals.append('✅' if _sv == '已完成' else ('⏳' if _sv == '未合成' else 'N/A'))
+                        elif field in FILE_FIELDS:
+                            fj = rec.get(field, '[]')
+                            try:
+                                fl = _json.loads(fj) if isinstance(fj, str) else fj
+                                if fl and len(fl) > 0:
+                                    rid = rec.get('id', '')
+                                    uuid_pat = r'_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-zA-Z0-9]+)$'
+                                    links = []
+                                    for fname in fl:
+                                        fpath = _find_file_in_nfs(fname, rid)
+                                        dn = os.path.basename(fname)
+                                        m = re.search(uuid_pat, dn)
+                                        if m:
+                                            dn = dn[:m.start()] + m.group(1)
+                                        if fpath:
+                                            links.append(f'```data {{"data_type":"file_link","content":{{"label":"{dn}","link":"{fpath}","view":"outer"}}}}```')
+                                        else:
+                                            links.append(f"❌ {dn}")
+                                    vals.append("<br>".join(links))
+                                else:
+                                    vals.append('[]')
+                            except Exception:
+                                vals.append('[]')
+                        elif field == 'quotation_amount':
+                            v = rec.get(field)
+                            vals.append(f"¥{v:,.1f}" if isinstance(v, (int, float)) and v else 'N/A')
+                        else:
+                            v = rec.get(field, 'N/A')
+                            if v is None or v == '':
+                                vals.append('N/A')
+                            elif isinstance(v, float):
+                                vals.append(f"{v:.1f}")
+                            else:
+                                vs = str(v)
+                                if field in TIME_DISPLAY_FIELDS and len(vs) >= 10:
+                                    vs = vs[:10]
+                                elif len(vs) > 30:
+                                    vs = vs[:27] + "..."
+                                vals.append(vs)
+                    grp_md += "| " + " | ".join(vals) + " |\n"
+
+            components.append({"description": grp_md, "type": "markdown", "data": {}})
+
+            # 📥 分组 Excel 下载
+            try:
+                export_result = _export_query_to_excel(records, all_fields, table)
+                if export_result:
+                    export_path, _ = export_result
+                    components.append({
+                        "description": "",
+                        "type": "file_link",
+                        "data": {
+                            "label": f"📥 下载Excel ({len(records)}条记录)",
+                            "link": export_path,
+                            "view": "outer"
+                        }
+                    })
+            except Exception as e:
+                logger.warning(f"[EXCEL_PRESCAN] 重复预览导出失败: {e}")
+
+            # 📦 附件打包下载
+            try:
+                zip_result = _export_attachments_zip(records)
+                if zip_result:
+                    zip_path, _, file_count = zip_result
+                    components.append({
+                        "description": "",
+                        "type": "file_link",
+                        "data": {
+                            "label": f"📦 下载附件 ({file_count}个文件)",
+                            "link": zip_path,
+                            "view": "outer"
+                        }
+                    })
+            except Exception as e:
+                logger.warning(f"[EXCEL_PRESCAN] 附件zip导出失败: {e}")
+
+    # ── 5. 操作提示 ──
+    action_md = "\n---\n\n❓ **如何处理？**\n\n"
+    action_md += "- **跳过重复行**（推荐）：只导入不重复的记录\n"
+    action_md += "- **允许插入重复行**：将所有记录（包括重复）导入\n\n"
+    action_md += "请回复 **跳过重复** 或 **允许重复**\n"
+    components.append({"description": action_md, "type": "markdown", "data": {}})
+
+    return build_multi_component_response(
+        components=components,
+        prefix_text=f"📊 Excel预扫描完成 — {db_dup_count} 行与数据库重复",
+        output_mode=OutputMode.RESPONSE,
+    )
+
+
+def _show_duplicate_preview_fallback(
+    validation_result, file_path, table, prescan_token,
+    invalid_count, excel_dup_count, db_dup_count,
+) -> ToolResponse:
+    """XCurve不可用时的纯文本回退"""
+    msg = f"📊 Excel数据预扫描结果\n\n"
+    msg += f"文件: {file_path}\n表: {table}\n总行数: {validation_result['total_rows']} 行\n\n"
+    if invalid_count > 0:
+        msg += f"  ❌ 无效记录: {invalid_count} 条\n"
+    if db_dup_count > 0:
+        msg += f"  ⚠️  与数据库重复: {db_dup_count} 行\n"
+    for dup in validation_result.get('duplicate_with_db', [])[:5]:
+        recs = dup.get('existing_records', [])
+        msg += f"第{dup['row']}行: `{dup['smiles']}` — 已存在 {len(recs)} 条记录\n"
+    msg += "\n请回复 **跳过重复** 或 **允许重复**\n"
     return _success_response(msg)
 
 
-def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None) -> ToolResponse:
-    """从Excel文件批量插入记录（支持重复检测预扫描）
+def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None, attachments_dir: str = None, _prescan_token: str = None) -> ToolResponse:
+    """从Excel文件批量插入记录（支持重复检测预扫描 + 自动文件归档）
     
     Args:
         table: 表名，如 "quotation_records"
@@ -4159,31 +5111,50 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
                           - None: 检测到重复时返回预览，要求用户确认（默认）
                           - "skip": 跳过重复行
                           - "allow": 允许插入重复行（同一分子的不同报价）
+        attachments_dir: 【可选】附件临时目录路径
+                        如果指定，系统会自动从该目录匹配并归档文件
+                        例如："/opt/nfs-share/upload-batch-20260226/"
+                        支持子目录结构：Excel中可写 "客户A/报价.pdf"
+        _prescan_token: 【内部参数】预扫描令牌，用于防止重复预扫描
         
     Returns:
         ToolResponse: 操作结果，包含成功和失败的条数
+                     如果指定了attachments_dir，还会包含文件归档统计信息
         
     示例：
-        # 第一次调用：自动检测重复
+        # 基础用法：仅导入数据（现有行为）
         insert_from_excel(table="quotation_records", file_path="data.xlsx")
         
-        # 根据预览结果，用户选择跳过重复
-        insert_from_excel(table="quotation_records", file_path="data.xlsx", handle_duplicates="skip")
+        # 高级用法：导入数据 + 自动归档文件
+        insert_from_excel(
+            table="quotation_records",
+            file_path="data.xlsx",
+            attachments_dir="/opt/nfs-share/upload-batch-20260226/"
+        )
         
-        # 或者用户选择允许重复
-        insert_from_excel(table="quotation_records", file_path="data.xlsx", handle_duplicates="allow")
+        # 处理重复SMILES
+        insert_from_excel(table="quotation_records", file_path="data.xlsx", handle_duplicates="skip")
         
     特殊说明：
         - SMILES字段会自动校验合法性，无效的SMILES会被拒绝并记录错误
         - 默认会预扫描检测重复，发现重复时返回预览信息
         - 用户确认处理方式后，再次调用并指定handle_duplicates参数执行导入
         - Excel中的原始SMILES会在导入前进行标准化处理
+        - 如果指定attachments_dir，文件归档失败不影响数据导入（降级策略）
     """
     # 记录开始日志
     logger.info(f"[EXCEL_IMPORT] 开始导入: 表={table}, 文件={file_path}, handle_duplicates={handle_duplicates}")
     
     backup_file = None
     try:
+        # 🆕 自动推断attachments_dir（如果未指定且Excel在projects目录中）
+        if not attachments_dir and file_path:
+            if '/projects/' in file_path or '\\projects\\' in file_path:
+                excel_dir = os.path.dirname(os.path.abspath(file_path))
+                if os.path.exists(excel_dir):
+                    attachments_dir = excel_dir
+                    logger.info(f"[EXCEL_IMPORT] 🔍 自动推断附件目录: {attachments_dir}")
+        
         if not PANDAS_AVAILABLE:
             logger.error("[EXCEL_IMPORT] pandas库未安装")
             return _error_response("需要安装pandas库：pip install pandas openpyxl")
@@ -4199,7 +5170,10 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
         
         # 方式1：检查绝对路径是否存在
         if os.path.isabs(file_path) and os.path.exists(file_path):
-            resolved_path = file_path
+            real = os.path.realpath(file_path)
+            if ".." in os.path.normpath(file_path):
+                return _error_response("❌ 非法路径：不允许包含路径遍历符号")
+            resolved_path = real
             logger.info(f"[EXCEL_IMPORT] ✅ 使用绝对路径: {resolved_path}")
         else:
             # 方式2：使用智能查找（处理UUID不匹配和UUID后缀）
@@ -4239,6 +5213,39 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
         # 如果handle_duplicates为None，执行预扫描
         auto_import = False  # 标记是否自动导入
         if handle_duplicates is None:
+            # 快速检查：本轮是否已经做过预扫描（避免 LLM 同轮重复调用导致响应缓慢）
+            from xcs_genius.core import operation_guard as _og
+            _guard_key = f"excel_prescan:{table}"
+            _sess = _og._get_session()
+            if _guard_key in _sess['guards'] and _sess['guards'][_guard_key]['turn_id'] == _sess['turn_id']:
+                logger.info("[EXCEL_IMPORT] 本轮已完成预扫描，跳过重复执行，等待用户确认")
+                return _error_response(
+                    "⏳ 预扫描已完成，等待用户确认中。\n\n"
+                    "你已经向用户展示了预扫描结果，现在必须停止调用工具，等待用户回复。\n"
+                    "用户将回复「跳过重复」或「允许重复」，届时再调用 insert_from_excel。\n"
+                    "**⚠️ 请立即停止，不要再调用任何工具。**"
+                )
+            
+            # 🔧 防重复预扫描机制: 生成文件内容哈希令牌
+            import hashlib
+            file_content_hash = hashlib.md5(
+                f"{resolved_path}:{df.to_json()}:{table}".encode()
+            ).hexdigest()[:16]  # 使用前16位作为令牌
+            
+            # 🚨 检查是否是重复预扫描
+            if _prescan_token == file_content_hash:
+                logger.warning("[EXCEL_IMPORT] ⚠️ 检测到重复预扫描，拒绝执行")
+                error_msg = (
+                    "⚠️ 检测到重复预扫描!\n\n"
+                    "您刚刚已经看过此文件的预扫描结果。\n"
+                    "请根据上次的预扫描结果，选择处理方式:\n\n"
+                    f"  • 跳过重复: insert_from_excel(table=\"{table}\", file_path=\"{resolved_path}\", handle_duplicates=\"skip\")\n"
+                    f"  • 允许重复: insert_from_excel(table=\"{table}\", file_path=\"{resolved_path}\", handle_duplicates=\"allow\")\n"
+                    f"  • 覆盖已存在: insert_from_excel(table=\"{table}\", file_path=\"{resolved_path}\", handle_duplicates=\"overwrite\")\n\n"
+                    "❌ **请不要遗漏 `handle_duplicates` 参数!**\n"
+                )
+                return _error_response(error_msg)
+            
             logger.info("[EXCEL_IMPORT] 执行预扫描，检测重复SMILES")
             validation_result = _prescan_excel_for_duplicates(df, table)
             
@@ -4249,7 +5256,9 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
             
             # 如果有任何问题，返回预览让用户确认
             if has_invalid or has_excel_dup or has_db_dup:
-                return _show_duplicate_preview(validation_result, file_path, table)
+                from xcs_genius.core import operation_guard
+                operation_guard.register(f"excel_prescan:{table}")
+                return _show_duplicate_preview(validation_result, resolved_path, table, prescan_token=file_content_hash)
             
             # 没有任何问题，自动导入
             if len(validation_result['valid_rows']) > 0:
@@ -4292,6 +5301,10 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
         fail_count = 0
         fail_details = []
         
+        # 🆕 准备文件归档数据结构（用于批量归档）
+        pending_archives = []  # 格式: [{'record_id': '...', 'files': {...}}, ...]
+        inserted_ids = []  # 🆕 收集成功插入的记录ID（用于自动展示）
+        
         # 获取要插入的字段（包括id和canonical_smiles）
         fields_to_insert = []
         for field_name, field_info in schema["fields"].items():
@@ -4309,8 +5322,32 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
                         # 处理NaN值
                         if pd.isna(value):
                             continue
-                        # 转换为SQLite支持的类型
-                        data[field] = _convert_to_sqlite_type(value)
+                        
+                        # 🆕 文件字段特殊处理（转为JSON数组格式）
+                        if field in FILE_FIELDS:
+                            import json
+                            if pd.isna(value) or value == "":
+                                data[field] = "[]"  # 空值 → 空数组
+                            else:
+                                # 支持中英文逗号分隔的多文件,转为JSON数组格式
+                                import re
+                                files_list = [f.strip() for f in re.split(r'[,，]', str(value)) if f.strip()]
+                                data[field] = json.dumps(files_list, ensure_ascii=False)
+                                logger.info(f"[EXCEL_IMPORT] 行{idx+2} 文件字段 {field}: {files_list}")
+                        else:
+                            # ⭐ Phase 9: 特殊字段智能转换（优先处理）
+                            if field == 'is_deal':
+                                # 成交状态：支持 是/否、yes/no、true/false、0/1
+                                data[field] = _convert_is_deal_value(value)
+                            elif field in ['quotation_date', 'deal_date', 'create_time']:
+                                # 日期字段：统一为 YYYY-MM-DD 格式
+                                data[field] = _convert_date_value(value)
+                            elif field == 'quotation_amount':
+                                # 金额字段：去除货币符号和千位分隔符
+                                data[field] = _convert_amount_value(value)
+                            else:
+                                # 其他字段：使用通用转换
+                                data[field] = _convert_to_sqlite_type(value)
                 
                 # 解析字段别名（虽然已经映射，但为了统一处理）
                 resolved_data = resolve_field_aliases(table, data)
@@ -4325,7 +5362,7 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
                     if "smiles" in error_msg.lower() and "smiles" in resolved_data:
                         fail_details.append(
                             f"第{idx+2}行错误:\n"
-                            f"  smiles: {resolved_data.get('smiles', 'N/A')}\n"
+                            f"  smiles: `{resolved_data.get('smiles', 'N/A')}`\n"
                             f"  错误原因: {error_msg}"
                         )
                     else:
@@ -4388,8 +5425,8 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
                         fail_count += 1
                         fail_details.append(
                             f"第{idx+2}行: 检测到重复SMILES（相同化学结构）\n"
-                            f"  smiles: {original}\n"
-                            f"  canonical_smiles: {canonical}\n"
+                            f"  smiles: `{original}`\n"
+                            f"  canonical_smiles: `{canonical}`\n"
                             f"  数据库中已存在相同结构的记录：\n" + "\n".join(existing_info) +
                             (f"\n  （共{len(existing_records)}条重复记录）" if len(existing_records) > 3 else "")
                         )
@@ -4438,6 +5475,39 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
                         insert_values
                     )
                     success_count += 1
+                    
+                    # 🆕 收集成功插入的记录ID（用于自动展示）
+                    if 'id' in complete_data:
+                        inserted_ids.append(complete_data['id'])
+                    
+                    # 🆕 如果指定了attachments_dir，收集文件归档信息
+                    if attachments_dir:
+                        import json
+                        files_to_archive = {}
+                        
+                        for field in FILE_FIELDS:
+                            if field in complete_data:
+                                # complete_data[field] 是JSON字符串: '["file1.pdf", "file2.doc"]'
+                                try:
+                                    field_value = complete_data[field]
+                                    if isinstance(field_value, str) and field_value != "[]":
+                                        files_list = json.loads(field_value)
+                                        if files_list:  # 非空列表
+                                            files_to_archive[field] = files_list
+                                except:
+                                    pass  # 解析失败，跳过
+                        
+                        if files_to_archive:
+                            pending_archives.append({
+                                'record_id': complete_data['id'],  # 已生成的record_id
+                                'files': files_to_archive
+                            })
+                            logger.debug(
+                                f"[EXCEL_IMPORT] 记录归档任务: "
+                                f"record_id={complete_data['id']}, "
+                                f"files={list(files_to_archive.keys())}"
+                            )
+                    
                 except Exception as e:
                     # 捕获UNIQUE constraint错误
                     if "UNIQUE constraint failed" in str(e) or "unique" in str(e).lower():
@@ -4455,6 +5525,73 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
         logger.info(f"[EXCEL_IMPORT] 事务提交成功: 成功={success_count}, 失败={fail_count}")
         conn.close()
         
+        # 🆕 第2阶段：批量归档文件（仅当指定了attachments_dir且有待归档文件）
+        archive_stats = None
+        if attachments_dir and pending_archives:
+            logger.info(f"[EXCEL_IMPORT] 开始批量归档文件...")
+            logger.info(f"[EXCEL_IMPORT] 附件目录: {attachments_dir}")
+            logger.info(f"[EXCEL_IMPORT] 待归档记录数: {len(pending_archives)}")
+            
+            try:
+                archive_stats = _batch_archive_files_for_excel(
+                    pending_archives=pending_archives,
+                    attachments_dir=attachments_dir
+                )
+                logger.info(f"[EXCEL_IMPORT] 归档完成: {archive_stats}")
+                
+                # 🆕 第3阶段：更新数据库中的文件名（添加扩展名）
+                if archive_stats.get('filename_mapping'):
+                    import json
+                    conn = _db_manager.get_connection()
+                    cursor = conn.cursor()
+                    
+                    for record_id, fields_mapping in archive_stats['filename_mapping'].items():
+                        for field_name, file_mapping in fields_mapping.items():
+                            if not file_mapping:
+                                continue
+                            
+                            # 获取当前字段值
+                            cursor.execute(f"SELECT {field_name} FROM {table} WHERE id = ?", (record_id,))
+                            result = cursor.fetchone()
+                            if not result:
+                                continue
+                            
+                            current_value = result[0]
+                            try:
+                                current_files = json.loads(current_value) if current_value else []
+                            except:
+                                current_files = []
+                            
+                            # 更新文件名（Excel中的名称 → 归档后的名称）
+                            updated_files = []
+                            for f in current_files:
+                                updated_name = file_mapping.get(f, f)  # 如果有映射就用新名称
+                                updated_files.append(updated_name)
+                                if updated_name != f:
+                                    logger.info(f"[EXCEL_IMPORT] 更新文件名: {f} → {updated_name} (record={record_id}, field={field_name})")
+                            
+                            # 写回数据库
+                            new_value = json.dumps(updated_files, ensure_ascii=False)
+                            cursor.execute(
+                                f"UPDATE {table} SET {field_name} = ? WHERE id = ?",
+                                (new_value, record_id)
+                            )
+                    
+                    conn.commit()
+                    conn.close()
+                    logger.info(f"[EXCEL_IMPORT] ✅ 数据库文件名已更新（添加扩展名）")
+                    
+            except Exception as e:
+                logger.error(f"[EXCEL_IMPORT] 批量归档失败: {e}", exc_info=True)
+                archive_stats = {
+                    'total': 0,
+                    'archived': 0,
+                    'failed': 0,
+                    'error': str(e)
+                }
+        elif attachments_dir and not pending_archives:
+            logger.info(f"[EXCEL_IMPORT] 指定了attachments_dir，但没有待归档文件")
+        
         # 记录操作信息（用于撤销）
         _save_last_operation({
             "timestamp": datetime.now().isoformat(),
@@ -4466,15 +5603,90 @@ def insert_from_excel(table: str, file_path: str, handle_duplicates: str = None)
             "backup_file": backup_file if backup_file else "last_operation_backup.db"
         })
         
-        # 格式化结果
-        result_text = f"✅ Excel批量插入完成\n"
-        if auto_import:
-            result_text += "（预扫描通过，已自动导入）\n\n"
-        result_text += f"表: {table}\n"
-        result_text += f"文件: {file_path}\n"
-        result_text += f"成功插入: {success_count} 条\n"
-        result_text += f"失败: {fail_count} 条\n"
+        # 🆕 收集新增记录的ID列表和详细数据(用于自动展示)
+        new_record_ids = []
+        new_records_formatted = None  # 用于存储格式化后的表格字符串
         
+        if inserted_ids:
+            # inserted_ids在插入时收集
+            new_record_ids = inserted_ids[-success_count:] if success_count > 0 else []
+            
+            # 🆕 如果记录数<=10,查询详情并生成标准表格
+            if new_record_ids and success_count <= 10:
+                try:
+                    schema = get_schema(table)
+                    if schema:
+                        fields = list(schema["fields"].keys())
+                        
+                        conn = _db_manager.get_connection()
+                        cursor = conn.cursor()
+                        placeholders = ','.join(['?' for _ in new_record_ids])
+                        fields_str = ", ".join(fields)
+                        query = f"SELECT {fields_str} FROM {table} WHERE id IN ({placeholders}) ORDER BY id DESC"
+                        cursor.execute(query, new_record_ids)
+                        rows = cursor.fetchall()
+                        conn.close()
+                        
+                        # 使用现有的格式化函数生成标准表格(不含分页信息)
+                        formatted_response = _format_general_query_results_with_xcurve(
+                            results=rows,
+                            fields=fields,
+                            table=table,
+                            total_count=len(rows),
+                            offset=0,
+                            conditions=None
+                        )
+                        
+                        # ToolResponse返回的是content列表,提取文本
+                        if formatted_response.content and len(formatted_response.content) > 0:
+                            # content[0]是dict,包含type和text字段
+                            first_content = formatted_response.content[0]
+                            if isinstance(first_content, dict) and 'text' in first_content:
+                                new_records_formatted = first_content['text']
+                            else:
+                                # 兼容TextBlock对象
+                                new_records_formatted = first_content.text if hasattr(first_content, 'text') else str(first_content)
+                            
+                            # 移除顶部的"查询结果"标题块,保留表格
+                            if '### 📋 数据详情' in new_records_formatted:
+                                new_records_formatted = new_records_formatted.split('### 📋 数据详情', 1)[1].strip()
+                            
+                except Exception as e:
+                    logger.warning(f"[EXCEL_IMPORT] 无法生成新增记录表格: {e}")
+        
+        # 格式化结果 (遵循三段式可视化标准)
+        # 1️⃣ 状态头
+        result_text = f"✅ Excel批量插入完成 - 成功插入 {success_count} 条记录\n\n"
+        
+        # 元数据信息(简化)
+        result_text += f"**文件**: {file_path.split('/')[-1]}  \n"  # 只显示文件名
+        
+        # 2️⃣ 数据体 - 新增记录详情表格
+        if new_records_formatted:
+            result_text += f"\n## 📊 新增记录详情\n\n"
+            result_text += new_records_formatted + "\n"
+        elif new_record_ids:
+            # 如果生成表格失败,降级为ID列表
+            result_text += f"\n**新增记录ID**: {', '.join(new_record_ids[:20])}  \n"
+            if success_count > 10:
+                result_text += f"💡 记录较多({success_count}条),如需查看详情请使用: 查询 {{记录ID}}  \n"
+        
+        # 3️⃣ 收尾块 (Footer Block)
+        result_text += f"\n📋 已成功导入 {success_count} 条记录"
+        
+        # 附件归档统计(简化)
+        if archive_stats and archive_stats['total'] > 0:
+            result_text += f", 归档 {archive_stats['archived']}/{archive_stats['total']} 个附件"
+            if archive_stats['failed'] > 0:
+                result_text += f" (⚠️ {archive_stats['failed']}个失败)"
+        result_text += "  \n\n"
+        
+        # 后续操作提示(简化)
+        result_text += f"💡 **后续操作**:  \n"
+        result_text += f"- 修改记录: 提供记录ID和修改内容  \n"
+        result_text += f"- 撤销导入: 回复\"撤销上次操作\"  \n"
+        
+        # 失败详情(如果有)
         if fail_details:
             result_text += f"\n失败的记录详情：\n"
             for detail in fail_details[:10]:  # 最多显示10条错误
@@ -4585,6 +5797,11 @@ def undo_last_operation(confirm: bool = False) -> ToolResponse:
     logger.info(f"[UNDO] 撤销请求: confirm={confirm}")
     
     try:
+        # 🆕 P0修复: 处理AgentScope参数序列化Bug
+        if isinstance(confirm, str):
+            confirm = confirm.lower() in ('true', '1', 'yes')
+            logger.warning(f"[UNDO] ⚠️ confirm参数被序列化为字符串，已修复: {confirm}")
+        
         # 1. 读取上一次操作信息
         last_op = _load_last_operation()
         
@@ -4618,9 +5835,13 @@ def undo_last_operation(confirm: bool = False) -> ToolResponse:
                 preview += f"成功插入: {last_op.get('success_count', 0)} 条\n"
                 preview += f"失败: {last_op.get('fail_count', 0)} 条\n"
             
-            preview += f"\n⚠️ 警告：撤销后，该操作产生的所有数据变更都会丢失！\n"
+            preview += f"\n⚠️ **警告：撤销后，该操作产生的所有数据变更都会丢失！**\n"
             preview += f"数据库将完整恢复到 {last_op['timestamp']} 之前的状态。\n\n"
-            preview += f"确认撤销请调用: undo_last_operation(confirm=True)"
+            preview += "💡 如需执行撤销，请回复：**确认**\n\n"
+            preview += "🔔 **待确认操作**: 撤销上次操作"
+            
+            from xcs_genius.core import operation_guard
+            operation_guard.register("undo")
             
             return _success_response(preview)
         
@@ -4632,7 +5853,7 @@ def undo_last_operation(confirm: bool = False) -> ToolResponse:
         
         # 恢复备份
         try:
-            db_path = "text_data.db"
+            db_path = "data/xcs_genius.db"
             shutil.copy2(backup_file, db_path)
             
             size_mb = os.path.getsize(db_path) / (1024 * 1024)
@@ -4641,10 +5862,19 @@ def undo_last_operation(confirm: bool = False) -> ToolResponse:
             # 清除操作记录
             _clear_last_operation()
             
+            # 刷新连接池（数据库文件已被替换）
+            try:
+                _db_manager.close_all()
+                _db_manager._init_connection_pool()
+                logger.info("[UNDO] 连接池已刷新")
+            except Exception as pool_err:
+                logger.warning(f"[UNDO] 连接池刷新失败: {pool_err}")
+            
             result_text = f"✅ 撤销成功\n\n"
             result_text += f"已撤销操作: {last_op['type']}\n"
             result_text += f"操作时间: {last_op['timestamp']}\n"
-            result_text += f"\n数据库已恢复到该操作之前的状态。"
+            result_text += f"\n数据库已恢复到该操作之前的状态。\n\n"
+            result_text += f"🏁 **操作已完成** - 撤销流程已结束"  # ⭐ Phase 12: 新增操作完成标记
             
             return _success_response(result_text)
             
@@ -4657,7 +5887,7 @@ def undo_last_operation(confirm: bool = False) -> ToolResponse:
         return _error_response(f"撤销操作失败: {str(e)}")
 
 
-def get_last_operation() -> ToolResponse:
+def check_undo_history() -> ToolResponse:
     """查看上一次操作信息
     
     功能说明：
@@ -4668,7 +5898,7 @@ def get_last_operation() -> ToolResponse:
         ToolResponse: 操作信息
         
     使用示例：
-        get_last_operation()
+        check_undo_history()
     """
     logger.info("[OPERATION] 查询最后操作")
     
@@ -4701,7 +5931,7 @@ def get_last_operation() -> ToolResponse:
             info += f"导入文件: {last_op.get('file_path', 'N/A')}\n"
             info += f"成功插入: {last_op.get('success_count', 0)} 条\n"
         
-        info += f"\n可使用 undo_last_operation() 撤销此操作"
+        info += f"\n💡 如需撤销此操作，请直接调用 undo_last_operation(confirm=False)"
         
         return _success_response(info)
         

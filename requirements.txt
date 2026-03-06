@@ -2,9 +2,9 @@
 # Python 3.8+
 
 # Core dependencies
-fastapi==0.104.1
-starlette==0.27.0  # 固定版本以兼容fastapi 0.104.1
-uvicorn[standard]==0.24.0
+fastapi>=0.110.0  # 升级到 0.110+ 以兼容 Starlette 0.52+
+starlette>=0.40.0  # 升级到 0.40+ 以修复中间件问题
+uvicorn[standard]>=0.24.0
 python-dotenv==1.0.0
 pydantic==2.5.0
 pydantic-settings==2.1.0

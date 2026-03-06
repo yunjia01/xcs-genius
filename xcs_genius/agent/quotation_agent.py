@@ -118,8 +118,16 @@ class QuotationAgent(ReActAgent):
         toolkit.register_tool_function(protected_tools.get_table_schema)
         toolkit.register_tool_function(protected_tools.insert_from_excel)
         toolkit.register_tool_function(protected_tools.undo_last_operation)
-        toolkit.register_tool_function(protected_tools.get_last_operation)
+        toolkit.register_tool_function(protected_tools.check_undo_history)
         toolkit.register_tool_function(extract_data_values)
+        
+        # 🆕 注册智能插入工具（通过 protected_tools 包装，确保双通道输出）
+        toolkit.register_tool_function(protected_tools.smart_insert_record)
+        logger.info("[AGENT] ✅ 智能插入工具已注册（双通道）")
+        
+        # 🆕 注册表单插入工具（通过 protected_tools 包装，确保双通道输出）
+        toolkit.register_tool_function(protected_tools.form_insert_record)
+        logger.info("[AGENT] ✅ 表单插入工具已注册（双通道）")
         
         # ⭐ 如果提供了context_path，注册文件操作工具
         if context_path:
@@ -133,17 +141,32 @@ class QuotationAgent(ReActAgent):
             toolkit.register_tool_function(protected_file_ops.search_files)
             logger.info("[AGENT] 文件操作工具已启用")
             
-            # ⭐ 注册Agent Skill（提供工作流指导）
+            # ⭐ 注册Agent Skills（使用验证器，提供工作流指导和规范）
             import os
-            skill_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills", "quotation_management")
-            if os.path.exists(skill_dir):
-                toolkit.register_agent_skill(skill_dir)
-                logger.info(f"[AGENT] Agent Skill已加载: {skill_dir}")
-            else:
-                logger.warning(f"[AGENT] Skill目录不存在: {skill_dir}")
+            from pathlib import Path
+            from xcs_genius.core.skill_validator import validate_and_register_skills
+            
+            skills_base_dir = Path(os.path.dirname(os.path.dirname(__file__))) / "skills"
+            
+            # 使用验证器注册 Skills（非严格模式，警告但不阻止启动）
+            try:
+                registered_count = validate_and_register_skills(
+                    toolkit=toolkit,
+                    skills_dir=skills_base_dir,
+                    strict_mode=False  # 非严格模式：警告缺失工具，但继续启动
+                )
+                logger.info(f"[AGENT] ✅ Skills验证并注册完成: {registered_count} 个")
+            except Exception as e:
+                logger.error(f"[AGENT] ❌ Skills注册失败: {e}")
+                # 非严格模式，失败也继续（保持向后兼容）
         
-        # 生成系统提示词
+        # 生成系统提示词（基础Prompt）
         system_prompt = generate_system_prompt()
+        
+        # 🔧 不再追加Skills详细内容到System Prompt
+        # AgentScope会通过toolkit.register_agent_skill()自动管理Skills
+        # 避免System Prompt过长导致LLM被"压垮"
+        logger.info(f"[AGENT] System Prompt长度: {len(system_prompt)} 字符")
         
         # 创建模型（with timeout）
         model = OpenAIChatModel(
@@ -164,9 +187,109 @@ class QuotationAgent(ReActAgent):
             formatter=OpenAIChatFormatter(),
             toolkit=toolkit,
             memory=InMemoryMemory(),
+            max_iters=3,
         )
         
         logger.info("[AGENT] Agent初始化完成")
+    
+    def _load_skills_content(self) -> str:
+        """加载所有Skills的详细内容
+        
+        Returns:
+            str: 所有Skills的Markdown内容
+            
+        Raises:
+            RuntimeError: 如果关键Skills加载失败
+        """
+        import os
+        
+        skills_base_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills")
+        
+        # 🆕 优先加载操作级Skills（细粒度，高优先级）
+        operation_skills = [
+            "insert_single_record",  # 🆕 插入单条记录（细粒度）
+            "insert_from_excel",     # 🆕 Excel批量导入（新增）
+            "query_by_smiles",       # 🆕 SMILES查询（细粒度）
+            "query_by_conditions",   # 🆕 条件查询（新增）
+            "delete_by_conditions",  # 🆕 条件删除（新增）
+            "record_update",         # 更新记录
+            "record_deletion",       # 删除操作（清空表）
+            "operation_history",     # 撤销操作
+        ]
+        
+        # 辅助Skills（保持现有）
+        auxiliary_skills = [
+            "query_operations",      # 通用查询
+            "quotation_management",  # 业务总览
+        ]
+        
+        # 横向功能Skills（最后加载，作为参考）
+        shared_skills = [
+            "form_handling",         # 表单处理
+            "data_validation",       # 数据验证
+            "smiles_operations",     # SMILES处理
+        ]
+        
+        # 合并加载顺序：操作级 > 辅助 > 共享
+        skills_to_load = operation_skills + auxiliary_skills + shared_skills
+        
+        skills_content = "\n\n═══════════════════════════════════════════════════════════\n\n"
+        skills_content += "📚 【Skills详细指南】- 渐进式细粒度架构\n\n"
+        skills_content += "⚡ 核心操作Skills（优先查阅，分步指导）\n"
+        skills_content += "🔧 辅助Skills（通用场景）\n"
+        skills_content += "📖 共享手册（参考资料）\n\n"
+        
+        # 🆕 跟踪加载状态
+        loaded_count = 0
+        critical_skills = ["insert_single_record", "query_by_smiles", "form_handling"]  # 关键Skills
+        failed_critical = []
+        
+        for skill_name in skills_to_load:
+            skill_file = os.path.join(skills_base_dir, skill_name, "SKILL.md")
+            if os.path.exists(skill_file):
+                try:
+                    with open(skill_file, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                        # 跳过YAML front matter（前3-10行）
+                        lines = content.split('\n')
+                        if lines[0].strip() == '---':
+                            # 找到第二个 ---
+                            for i in range(1, min(len(lines), 15)):
+                                if lines[i].strip() == '---':
+                                    content = '\n'.join(lines[i+1:])
+                                    break
+                        skills_content += f"\n{'='*60}\n"
+                        skills_content += f"## Skill: {skill_name}\n"
+                        skills_content += f"{'='*60}\n\n"
+                        skills_content += content.strip()
+                        skills_content += "\n\n"
+                        loaded_count += 1
+                        logger.debug(f"[AGENT] ✅ Skill加载成功: {skill_name}")
+                except Exception as e:
+                    error_msg = f"[AGENT] ❌ 加载Skill失败 {skill_name}: {e}"
+                    logger.error(error_msg)
+                    if skill_name in critical_skills:
+                        failed_critical.append(skill_name)
+            else:
+                error_msg = f"[AGENT] ❌ Skill文件不存在: {skill_file}"
+                logger.error(error_msg)
+                if skill_name in critical_skills:
+                    failed_critical.append(skill_name)
+        
+        # 🆕 关键Skills加载失败时抛出异常
+        if failed_critical:
+            raise RuntimeError(
+                f"关键Skills加载失败: {', '.join(failed_critical)}\n"
+                f"这会导致Agent行为异常，无法启动。\n"
+                f"请检查skills目录完整性。"
+            )
+        
+        # 🆕 记录加载摘要
+        logger.info(f"[AGENT] ✅ Skills加载完成: {loaded_count}/{len(skills_to_load)}")
+        if loaded_count < len(skills_to_load):
+            logger.warning(f"[AGENT] ⚠️ 部分Skills加载失败，可能影响功能")
+        
+        return skills_content
     
     async def process_message(self, user_message: str) -> Msg:
         """处理用户消息（带SMILES脱敏）
@@ -188,8 +311,19 @@ class QuotationAgent(ReActAgent):
         # 使用脱敏后的输入构造消息
         masked_msg = Msg(name="用户", content=masked_input, role="user")
         
+        # 🆕 调试日志：打印LLM将接收的消息
+        logger.info(f"[AGENT_DEBUG] 用户消息: {masked_input[:100]}...")
+        logger.info(f"[AGENT_DEBUG] 当前内存消息数: {len(self.memory.get_memory()) if hasattr(self.memory, 'get_memory') else 'N/A'}")
+        
         # 调用Agent处理
         response = await self(masked_msg)
+        
+        # 🆕 调试日志：打印LLM返回的响应
+        logger.info(f"[AGENT_DEBUG] LLM响应类型: {type(response)}")
+        logger.info(f"[AGENT_DEBUG] LLM响应有内容: {bool(response.content) if hasattr(response, 'content') else 'N/A'}")
+        if hasattr(response, 'content'):
+            content_preview = str(response.content)[:200] if response.content else "空"
+            logger.info(f"[AGENT_DEBUG] LLM响应内容预览: {content_preview}")
         
         return response
     

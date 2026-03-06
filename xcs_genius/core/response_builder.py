@@ -7,10 +7,10 @@ from agentscope.message import TextBlock
 
 
 def embed_component_in_markdown(component_type: str, data: Dict[str, Any]) -> str:
-    """将XCurve组件嵌入Markdown
+    """将XCurve组件嵌入Markdown（对齐XCurve协议SDK格式）
     
     Args:
-        component_type: 组件类型（如 "form", "table", "smiles"）
+        component_type: 组件类型（如 "form", "smiles", "file_link"）
         data: 组件数据（字典）
     
     Returns:
@@ -18,10 +18,14 @@ def embed_component_in_markdown(component_type: str, data: Dict[str, Any]) -> st
     
     Example:
         >>> embed_component_in_markdown("form", {"schema": {...}})
-        '```xcurve type="form"\\n{...}\\n```'
+        '\\n\\n```data {"data_type": "form", "content": {"schema": {...}}}```\\n\\n'
     """
-    json_str = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
-    return f'```xcurve type="{component_type}"\n{json_str}\n```'
+    component_block = {
+        "data_type": component_type,
+        "content": data
+    }
+    json_str = json.dumps(component_block, ensure_ascii=False)
+    return f"\n\n```data {json_str}```\n\n"
 
 
 def build_form_response(

@@ -56,8 +56,54 @@ class SMILESProtector:
         
         if token_store:
             logger.info("[SMILES_PROTECTOR] ✅ Token持久化已启用")
+            # 🆕 关键修复：从持久化存储同步数据到内存映射表
+            self._load_from_store()
         else:
             logger.warning("[SMILES_PROTECTOR] ⚠️  Token持久化未启用（仅内存存储）")
+    
+    def _load_from_store(self):
+        """从持久化存储加载Token到内存映射表
+        
+        遍历token_store中的所有数据，重建内存映射表：
+        - token:SMILES_xxx → token_to_data
+        - canonical:CCO → canonical_to_token
+        """
+        if not self.token_store:
+            return
+        
+        try:
+            # JSONTokenStore的数据存储在self.data中
+            if hasattr(self.token_store, 'data'):
+                data = self.token_store.data
+                loaded_count = 0
+                
+                for key, value in data.items():
+                    if key.startswith('token:'):
+                        # 加载到 token_to_data
+                        token = key.replace('token:', '')
+                        self.token_to_data[token] = {
+                            'original': value.get('original'),
+                            'canonical': value.get('canonical')
+                        }
+                        loaded_count += 1
+                    elif key.startswith('canonical:'):
+                        # 加载到 canonical_to_token
+                        canonical = key.replace('canonical:', '')
+                        token = value.get('token')
+                        if token:
+                            self.canonical_to_token[canonical] = token
+                            # 同时建立original到token的映射
+                            original = value.get('original')
+                            if original and original not in self.original_to_token:
+                                self.original_to_token[original] = token
+                
+                logger.info(f"[SMILES_PROTECTOR] ✅ 从持久化存储加载了 {loaded_count} 个Token到内存")
+                logger.info(f"[SMILES_PROTECTOR] 📊 内存统计: token_to_data={len(self.token_to_data)}, canonical_to_token={len(self.canonical_to_token)}, original_to_token={len(self.original_to_token)}")
+            else:
+                logger.warning("[SMILES_PROTECTOR] ⚠️  token_store没有data属性，跳过加载")
+        except Exception as e:
+            logger.error(f"[SMILES_PROTECTOR] ❌ 从持久化存储加载失败: {e}")
+
     
     def mask_input(self, user_input: str) -> Tuple[str, List[Dict[str, str]]]:
         """输入脱敏：将用户输入中的SMILES替换为Token
@@ -170,6 +216,14 @@ class SMILESProtector:
                         'original': token_data['original'],
                         'canonical': token_data['canonical']
                     }
+                else:
+                    # 🆕 Token失效：明确记录日志并返回错误标记
+                    import logging
+                    logger = logging.getLogger(__name__)
+                    logger.error(f"[SMILES_PROTECTOR] ❌ Token失效或不存在: {obj}")
+                    logger.error(f"[SMILES_PROTECTOR] 可能原因: 1) Token已被删除 2) 数据库损坏 3) Token格式错误")
+                    # 返回特殊标记，让下游识别这是Token失效
+                    return f"__INVALID_TOKEN__:{obj}"
             return obj
         
         else:

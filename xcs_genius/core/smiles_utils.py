@@ -76,6 +76,10 @@ def validate_smiles(smiles: str) -> Tuple[bool, Optional[str]]:
     if not smiles:
         return False, "SMILES不能为空"
     
+    MAX_SMILES_LENGTH = 2000
+    if len(smiles) > MAX_SMILES_LENGTH:
+        return False, f"SMILES长度超限（{len(smiles)} > {MAX_SMILES_LENGTH}）"
+    
     # 延迟导入RDKit
     Chem, _, _, error = _import_rdkit()
     if Chem is None:

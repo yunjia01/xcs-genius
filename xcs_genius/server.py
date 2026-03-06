@@ -16,6 +16,9 @@ from xcs_genius.api.handler import extract_latest_user_message, load_conversatio
 from xcs_genius.api.stream_handler import stream_quotation_agent_response
 from xcs_genius.agent.quotation_agent import QuotationAgent
 
+# 🆕 上下文变量: 当前会话的预览缓存（从 shared_state 导入，避免循环导入）
+from xcs_genius.core.shared_state import current_session_preview_cache
+
 # 配置日志
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL),
@@ -43,6 +46,7 @@ class AgentSession:
     - Agent实例
     - 创建时间
     - 最后活跃时间
+    - 🆕 会话级预览缓存 (隔离不同会话的操作缓存)
     """
     def __init__(self, agent, context_path: Optional[str] = None):
         self.agent = agent
@@ -50,6 +54,11 @@ class AgentSession:
         self.created_at = time()
         self.last_active = time()
         self.lock = Lock()  # 会话级锁
+        
+        # 🆕 会话级预览缓存: 存储update/delete等操作的预览参数
+        # 格式: {cache_key: {'data': {...}, 'timestamp': float, 'operation': str}}
+        # 每个会话独立维护，避免跨会话污染
+        self.preview_cache: Dict[str, Dict] = {}
     
     def touch(self):
         """更新最后活跃时间"""
@@ -153,9 +162,10 @@ def clean_uuid_from_message(message: str) -> str:
 from time import time
 import json
 
-# 全局缓存字典：存储预览操作的参数
+# 全局缓存字典：存储预览操作的参数 (⚠️ 已废弃,保留用于向后兼容)
 # 格式: {cache_key: {'data': {...}, 'timestamp': ..., 'operation': '...'}}
-session_preview_cache = {}
+# 🆕 请使用 current_session_preview_cache 获取当前会话的缓存
+session_preview_cache = {}  # ← 全局缓存,存在跨会话污染问题!已废弃!
 
 # 缓存配置
 CACHE_TTL = 3600  # 缓存有效期：1小时（3600秒）
@@ -215,12 +225,37 @@ def cleanup_expired_cache():
         logger.info(f"[CACHE_CLEANUP] 清理了 {to_remove} 个旧缓存（超过容量限制）")
 
 
+def _cleanup_expired_exports(max_age_seconds: int = 86400):
+    """清理超过 max_age_seconds 的查询导出文件（默认24小时）"""
+    import time
+    export_dir = Path("/opt/nfs-share/exports")
+    if not export_dir.exists():
+        return
+    now = time.time()
+    removed = 0
+    for pattern in ["export_*.xlsx", "attachments_*.zip"]:
+        for f in export_dir.glob(pattern):
+            try:
+                if now - f.stat().st_mtime > max_age_seconds:
+                    f.unlink()
+                    removed += 1
+            except Exception:
+                pass
+    if removed:
+        logger.info(f"[EXPORT_CLEANUP] 已清理 {removed} 个过期导出文件")
+
+
 async def periodic_cache_cleanup():
     """定期清理缓存的后台任务（每5分钟执行一次）"""
     while True:
         await asyncio.sleep(300)  # 5分钟
         try:
             cleanup_expired_cache()
+            from xcs_genius.core import operation_guard
+            operation_guard.cleanup()
+            from xcs_genius.core.smart_insert import cleanup_pending_duplicates
+            cleanup_pending_duplicates()
+            _cleanup_expired_exports()
         except Exception as e:
             logger.error(f"[CACHE_CLEANUP] 清理任务失败: {e}")
 
@@ -260,17 +295,28 @@ async def get_agent(context_path: Optional[str] = None, session_id: Optional[str
         session_id: 会话ID（用于隔离并发请求）
         
     Returns:
-        QuotationAgent实例
+        QuotationAgent实例 + 设置当前会话的预览缓存到context
     """
     # 如果没有提供session_id，创建临时Agent（不缓存）
     if not session_id:
         logger.info("[SERVER] 创建临时Agent实例（无会话ID）")
         if context_path:
             ensure_workspace_directories(context_path)
+        
+        # 🆕 为临时会话创建独立缓存
+        temp_cache = {}
+        current_session_preview_cache.set(temp_cache)
+        logger.debug("[SESSION_CACHE] ✅ 临时会话缓存已设置")
+        
         return QuotationAgent(context_path=context_path)
     
     # 使用会话管理器获取或创建Agent
     session = await _session_manager.get_or_create_session(session_id, context_path)
+    
+    # 🆕 设置当前会话的预览缓存到context变量
+    # 这样tools.py中的函数可以通过current_session_preview_cache.get()访问
+    current_session_preview_cache.set(session.preview_cache)
+    logger.debug(f"[SESSION_CACHE] ✅ 会话 {session_id[:8]}... 的缓存已设置 (当前缓存项数: {len(session.preview_cache)})")
     
     # 确保工作空间目录存在
     if context_path:
@@ -338,7 +384,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# 添加CORS中间件（兼容Starlette 0.52+）
+# 添加CORS中间件
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],  # 允许所有源
@@ -346,6 +392,17 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# 422 详细错误日志
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request, exc):
+    errors = [{"loc": e.get("loc"), "msg": e.get("msg"), "type": e.get("type")} for e in exc.errors()]
+    logger.error(f"[422] 请求验证失败: {errors}")
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 
 # ==================== API端点 ====================
@@ -476,7 +533,8 @@ async def download_file(filename: str, context_link: str, record_id: Optional[st
                 '.pdf', '.doc', '.docx', '.txt', '.rtf',
                 '.xls', '.xlsx', '.csv', '.ppt', '.pptx',
                 '.png', '.jpg', '.jpeg', '.gif', '.bmp', '.svg', '.webp',
-                '.cdxml', '.mol', '.sdf', '.cml'
+                '.cdxml', '.mol', '.sdf', '.cml',
+                '.zip'
             }
             ext = Path(fname).suffix.lower()
             if ext not in ALLOWED_EXTENSIONS:
@@ -589,6 +647,7 @@ async def download_file(filename: str, context_link: str, record_id: Optional[st
         ALLOWED_NFS_ROOTS = [
             Path("/opt/nfs-share/attachments"),     # 全局附件
             Path("/opt/nfs-share/projects"),         # 前端项目
+            Path("/opt/nfs-share/exports"),          # 查询导出
             Path(context_link) / "images" / "attachments",  # VAST标准
         ]
         
@@ -675,7 +734,9 @@ async def chat_messages_curve(
             raise HTTPException(status_code=400, detail="仅支持streaming模式")
         
         # 获取Agent实例（传递session_id用于隔离）
-        session_id = request.message_id or request.workflow_id or f"temp_{time.time()}"
+        # 使用对话级稳定标识符，确保 preview_cache 跨请求持久化
+        # context_link（项目路径）在同一对话中保持不变
+        session_id = request.context_link or request.workflow_id or "_default_session"
         agent = await get_agent(context_path=request.context_link, session_id=session_id)
         
         # 清空记忆（每次请求独立）
@@ -750,8 +811,9 @@ async def chat_messages_curve(
 if __name__ == "__main__":
     import uvicorn
     
+    # 🔧 修复：直接传递app对象而不是字符串引用（避免重复导入问题）
     uvicorn.run(
-        "xcs_genius.server:app",  # 修复：使用完整模块路径
+        app,  # 直接使用app对象
         host=settings.API_HOST,
         port=settings.API_PORT,
         reload=False,  # 生产模式：禁用自动重载以避免频繁文件监控
